@@ -5,6 +5,17 @@ use freescape_data as fd;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+mod engine;
+#[allow(dead_code, unused_mut)]
+#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/geom.rs"]
+mod geom;
+#[allow(dead_code, unused_mut)]
+#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/palette.rs"]
+mod palette;
+#[allow(dead_code, unused_mut)]
+#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/raster.rs"]
+mod raster;
+
 struct World {
     current: u8,
     known: HashSet<u8>,
@@ -211,6 +222,8 @@ fn main() {
         }
         lists.push(objects);
     }
+
+    engine::dump(o, engine::game_data(db.clone(), strings.clone()));
 
     let mut rng = Rng(0x1234_5678_9ABC_DEF0);
     for (a, list) in castle.areas.iter().zip(&lists) {

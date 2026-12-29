@@ -1,0 +1,153 @@
+namespace freescape.engine
+
+// Port of area_data and the arrival rules in crates/freescape-engine/src/main.rs: one area
+// made ready to draw and to walk in.
+
+pub const EYE_HEIGHT: f32 = 1.75
+/// The player's box when standing.
+pub const STANDING: f32 = 5.0
+
+/// The game's database, read once.
+pub struct Game {
+    pub db: Vec<u8>
+    pub castle: freescape.data.CastleDb
+    pub strings: Vec<str>
+    /// Objects of area 255, shared by the other areas.
+    pub shared: Vec<freescape.data.FObject>
+}
+
+pub struct Level {
+    pub area_id: u8
+    pub name: str
+    pub scale: u8
+    /// The area's own objects and its ghosts: what the player meets.
+    pub objects: Vec<freescape.data.FObject>
+    /// With the shared scenery: what is drawn.
+    pub scenery: Vec<freescape.data.FObject>
+    pub colliders: Vec<Solid>
+    pub supports: Vec<Solid>
+    /// Boxes of all solid objects, for touch.
+    pub volumes: Vec<Solid>
+    pub targets: Vec<Target>
+    pub floor_y: f32
+    pub sky: [f32; 3]
+    pub usual_bg: [f32; 3]
+    pub under_fire_bg: [f32; 3]
+}
+
+pub fn Game.open(cmedf: [u8], cmle: [u8]) -> Option<Game> fails { std.Malformed } {
+    let db = freescape.data.rolling_xor_decrypt(cmedf, freescape.data.XOR_SEED)
+    let lang = freescape.data.rolling_xor_decrypt(cmle, freescape.data.XOR_SEED)
+    let .Some(castle) = freescape.data.parse_dos_db(db) else { return .None }
+    let shared: Vec<freescape.data.FObject> = []
+    if castle.area(255) is .Some(a) {
+        shared = freescape.data.parse_area_objects(db, a.offset, a.object_count) ?? []
+    }
+    .Some(Game { db: db, castle: castle, strings: freescape.data.read_lang_strings(lang, 0x11, 400)?, shared: shared })
+}
+
+/// The object states an area starts with, from the flags in the file.
+pub fn Game.start_states(g: Game, mut world: freescape.data.World) {
+    for a in g.castle.areas {
+        world.add_area(a.area_id)
+        if g.level(a.area_id) is .Some(l) {
+            for o in l.objects {
+                world.set_object(a.area_id, o.id, freescape.data.ObjState { invisible: o.initially_invisible(), destroyed: (o.flags & 0x20) != 0 })
+            }
+        }
+    }
+}
+
+pub fn Game.level(g: Game, area_id: u8) -> Option<Level> {
+    let .Some(a) = g.castle.area(area_id) else { return .None }
+    let .Some(objects) = freescape.data.parse_area_objects(g.db, a.offset, a.object_count) else { return .None }
+    if area_id != 255 && freescape.data.has_mapped_sensor(objects) {
+        freescape.data.import_ghost_groups(mut objects, g.shared)
+    }
+    let colliders: Vec<Solid> = []
+    let supports: Vec<Solid> = []
+    let volumes: Vec<Solid> = []
+    let floor_y = std.f32.MAX
+    for o in objects {
+        if collider_of(o, a.scale) is .Some(s) { colliders.push(s) }
+        if support_of(o, a.scale) is .Some(s) { supports.push(s) }
+        if o.obj_type >= 1 && o.obj_type <= 14 {
+            let s = box_of(o, a.scale)
+            volumes.push(s)
+            floor_y = floor_y.min(s.lo[1])
+        }
+    }
+    let scenery = freescape.data.merge_global_objects(objects, g.shared, freescape.data.global_structure_ids(objects))
+    let targets = targets_of(objects, a.scale)
+    .Some(Level {
+        area_id: area_id
+        name: freescape.data.resolve_area_name(g.strings, a.area_id, a.name_index) ?? "area $area_id"
+        scale: a.scale
+        objects: objects
+        scenery: scenery
+        colliders: colliders
+        supports: supports
+        volumes: volumes
+        targets: targets
+        floor_y: if floor_y == std.f32.MAX { 0.0 } else { floor_y }
+        sky: file_colour(g.castle.color_map, a.flags)
+        usual_bg: file_colour(g.castle.color_map, a.usual_bg)
+        under_fire_bg: file_colour(g.castle.color_map, a.under_fire_bg)
+    })
+}
+
+/// The triangles of everything present, in the files' order.
+pub fn Level.triangles(l: Level, world: freescape.data.World, paint: Paint) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    for o in l.scenery {
+        // Shared scenery has no state of its own here; the file's flags decide.
+        let shown = if world.object(l.area_id, o.id) is .Some(s) { !(s.invisible || s.destroyed) } else { (o.flags & 0xA0) == 0 }
+        if shown { add_object(mut out, o, l.scale, paint, [0.0; 3]) }
+    }
+    out
+}
+
+/// Tries positions beside x until the player fits.
+priv fn Level.beside(l: Level, x: f32, z: f32) -> f32 {
+    if blocked_by(l.colliders, l.floor_y, x, z, STANDING, NO_STEP).is_none() { return x }
+    for dx in [4.0f32, -4.0, 8.0, -8.0, 12.0, -12.0] {
+        if blocked_by(l.colliders, l.floor_y, x + dx, z, STANDING, NO_STEP).is_none() { return x + dx }
+    }
+    x
+}
+
+/// The eye in the middle of the area.
+pub fn Level.middle(l: Level) -> [f32; 3] {
+    let lo: [f32; 3] = [std.f32.MAX; 3]
+    let hi: [f32; 3] = [std.f32.MIN; 3]
+    for s in l.volumes {
+        for a in 0u64..3 {
+            lo[a] = lo[a].min(s.lo[a])
+            hi[a] = hi[a].max(s.hi[a])
+        }
+    }
+    let z = (lo[2] + hi[2]) * 0.5
+    [l.beside((lo[0] + hi[0]) * 0.5, z), l.floor_y + EYE_HEIGHT, z]
+}
+
+/// Where the eye is after arriving at an entrance. Entrance 0 keeps x and z; so does a
+/// coordinate of 255; an entrance that does not exist gives the middle of the area.
+pub fn Game.arrive(g: Game, l: Level, entrance: u8, from: [f32; 3]) -> [f32; 3] {
+    if entrance == 0 { return [l.beside(from[0], from[2]), l.floor_y + EYE_HEIGHT, from[2]] }
+    let found = entrance_pos(l.objects, entrance)
+    if found.is_none() { found = entrance_pos(g.shared, entrance) }
+    let .Some(pos) = found else { return l.middle() }
+    // The original puts the player in the middle of the entrance's cell.
+    let half = 0.5 / l.scale.to_f32()
+    let x = if pos[0] == 255 { from[0] } else { metres(pos[0], l.scale) }
+    let feet = if pos[1] == 255 { l.floor_y } else { metres(pos[1], l.scale) }
+    let z = if pos[2] == 255 { from[2] } else { -metres(pos[2], l.scale) }
+    [x + half, feet + 2.0 - half, z - half]
+}
+
+priv fn entrance_pos(objects: Vec<freescape.data.FObject>, id: u8) -> Option<[u8; 3]> {
+    for o in objects {
+        if o.obj_type == 0 && o.id == id { return .Some(o.pos) }
+    }
+    .None
+}

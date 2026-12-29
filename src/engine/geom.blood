@@ -1,0 +1,262 @@
+namespace freescape.engine
+
+// Port of crates/freescape-engine/src/geom.rs: objects to triangles with EGA colours.
+// Metres = file units / scale. The files' z axis points the other way: every object is
+// mirrored in z here, once. Faces of closed objects are clockwise seen from outside, which
+// Direct3D calls the front. Colour 0 is the clear colour and never drawn.
+
+@derive(Copy)
+pub struct Tri {
+    pub v: [[f32; 3]; 3]
+    pub colour: u8
+    /// Second colour of a dithered face; 0 = one flat colour.
+    pub colour2: u8 = 0
+    /// Cubes and pyramids: the face looks outward, so its back can be culled.
+    pub closed: bool = false
+}
+
+/// Shows the other side to the front.
+priv fn Tri.turn(mut t: Tri) {
+    let b = t.v[1]
+    t.v[1] = t.v[2]
+    t.v[2] = b
+}
+
+/// How an area turns file colours into EGA colours.
+pub struct Paint {
+    pub color_map: Vec<[u8; 4]>
+    /// By file colour: two colours to dither, a nibble each; 0 = flat.
+    pub pairs: [u8; 16] = [0; 16]
+    pub remaps: Vec<freescape.data.Remap> = []
+}
+
+pub fn metres(raw: u8, scale: u8) -> f32 { (freescape.data.world_coord(raw, scale) / 32.0).to_f32() }
+
+priv fn metres3(raw: [u8; 3], scale: u8) -> [f32; 3] {
+    [metres(raw[0], scale), metres(raw[1], scale), metres(raw[2], scale)]
+}
+
+/// Lowest and highest corner in the mirrored world.
+@derive(Copy)
+pub struct Extent {
+    pub lo: [f32; 3]
+    pub hi: [f32; 3]
+}
+
+/// The box of an object as the renderer sees it: hi is lo + size, exactly.
+priv fn drawn_extent(o: freescape.data.FObject, scale: u8) -> Extent {
+    let lo = metres3(o.pos, scale)
+    let size = metres3(o.size, scale)
+    lo[2] = -(lo[2] + size[2])
+    Extent { lo: lo, hi: [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]] }
+}
+
+priv fn quad(mut out: Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], colour: u8, closed: bool) {
+    out.push(Tri { v: [a, b, c], colour: colour, closed: closed })
+    out.push(Tri { v: [a, c, d], colour: colour, closed: closed })
+}
+
+/// Colours: west, east, bottom, top, near, far.
+priv fn cube(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8) {
+    let e = drawn_extent(o, scale)
+    let (x0, y0, z0) = (e.lo[0], e.lo[1], e.lo[2])
+    let (x1, y1, z1) = (e.hi[0], e.hi[1], e.hi[2])
+    quad(mut out, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], o.colors[0], true)
+    quad(mut out, [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], o.colors[1], true)
+    quad(mut out, [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0], o.colors[2], true)
+    quad(mut out, [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], o.colors[3], true)
+    // FreescapeBevy winds these two the other way, so it cannot cull backs. Not kept.
+    let first = out.len()
+    quad(mut out, [x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1], o.colors[4], true)
+    quad(mut out, [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], o.colors[5], true)
+    for i in first..out.len() { out[i].turn() }
+}
+
+/// A coordinate of a polygon or pyramid; 0 where the file has none.
+priv fn ordinate(o: freescape.data.FObject, i: u64, scale: u8) -> f32 {
+    if i < o.ordinates.len() { metres(o.ordinates[i], scale) } else { 0.0 }
+}
+
+/// Types 4 to 9: a base on one side of the box and a smaller top opposite it.
+/// Colours: the four sides, the base, the top.
+priv fn pyramid(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8) {
+    let e = drawn_extent(o, scale)
+    let (x0, y0, z0) = (e.lo[0], e.lo[1], e.lo[2])
+    let (x1, y1, z1) = (e.hi[0], e.hi[1], e.hi[2])
+    let (p0, p1, p2, p3) = (ordinate(o, 0, scale), ordinate(o, 1, scale), ordinate(o, 2, scale), ordinate(o, 3, scale))
+    let colors: [u8; 6] = [o.colors[0], o.colors[1], o.colors[2], o.colors[3], o.colors[4], o.colors[5]]
+    if o.obj_type <= 7 && o.ordinates.len() >= 4 {
+        // The mirror in z swaps the two z edges of the top.
+        let depth = metres(o.size[2], scale)
+        let near = p1
+        p1 = depth - p3
+        p3 = depth - near
+    }
+    if o.obj_type >= 8 {
+        colors[0] = o.colors[2]
+        colors[2] = o.colors[0]
+    }
+    let base: [[f32; 3]; 4] = [[0.0; 3]; 4]
+    let top: [[f32; 3]; 4] = [[0.0; 3]; 4]
+    match o.obj_type {
+        4 => {
+            base = [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]
+            top = [[x1, y0 + p0, z0 + p3], [x1, y0 + p2, z0 + p3], [x1, y0 + p2, z0 + p1], [x1, y0 + p0, z0 + p1]]
+        }
+        5 => {
+            base = [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]
+            top = [[x0, y0 + p0, z0 + p1], [x0, y0 + p2, z0 + p1], [x0, y0 + p2, z0 + p3], [x0, y0 + p0, z0 + p3]]
+        }
+        6 => {
+            base = [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]
+            top = [[x0 + p0, y1, z0 + p1], [x0 + p2, y1, z0 + p1], [x0 + p2, y1, z0 + p3], [x0 + p0, y1, z0 + p3]]
+        }
+        7 => {
+            base = [[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]]
+            top = [[x0 + p2, y0, z0 + p1], [x0 + p0, y0, z0 + p1], [x0 + p0, y0, z0 + p3], [x0 + p2, y0, z0 + p3]]
+        }
+        8 => {
+            // North in the file; the mirror makes it point south.
+            base = [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
+            top = [[x0 + p0, y0 + p1, z0], [x0 + p2, y0 + p1, z0], [x0 + p2, y0 + p3, z0], [x0 + p0, y0 + p3, z0]]
+        }
+        _ => {
+            base = [[x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]]
+            top = [[x0 + p0, y0 + p3, z1], [x0 + p2, y0 + p3, z1], [x0 + p2, y0 + p1, z1], [x0 + p0, y0 + p1, z1]]
+        }
+    }
+    for i in 0u64..4 {
+        let j = (i + 1) % 4
+        quad(mut out, top[i], top[j], base[j], base[i], colors[i], true)
+    }
+    quad(mut out, base[0], base[1], base[2], base[3], colors[4], true)
+    quad(mut out, top[3], top[2], top[1], top[0], colors[5], true)
+}
+
+/// Type 3, flat in the axis without size. Both sides are drawn; colours: front, back.
+priv fn rectangle(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8) {
+    let e = drawn_extent(o, scale)
+    let (x0, y0, z0) = (e.lo[0], e.lo[1], e.lo[2])
+    let (x1, y1, z1) = (e.hi[0], e.hi[1], e.hi[2])
+    let (front, back) = (o.colors[0], o.colors[1])
+    if o.size[0] == 0 {
+        quad(mut out, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], front, false)
+        quad(mut out, [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0], back, false)
+    } else if o.size[1] == 0 {
+        // Seen from above a floor shows its back colour, so that side comes first.
+        quad(mut out, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], back, false)
+        // The last corner should be z0; FreescapeBevy has z1 and the first side hides it.
+        quad(mut out, [x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z1], front, false)
+    } else {
+        quad(mut out, [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], front, false)
+        quad(mut out, [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z0], back, false)
+    }
+}
+
+/// How wide a line is drawn (the chains of the drawbridge).
+const LINE_WIDTH: f32 = 0.58
+
+/// Types 10 to 14: absolute corners, drawn as a fan from the first, both sides.
+priv fn polygon(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8) {
+    let corners: Vec<[f32; 3]> = []
+    for i in 0..o.ordinates.len() / 3 {
+        corners.push([ordinate(o, i * 3, scale), ordinate(o, i * 3 + 1, scale), -ordinate(o, i * 3 + 2, scale)])
+    }
+    if corners.len() < 2 { return }
+    if corners.len() == 2 {
+        // A line gets width along the first axis where it has none.
+        let axis: u64 = 0
+        for a in 0u64..3 {
+            if o.size[a] == 0 {
+                axis = a
+                break
+            }
+        }
+        let (from, to) = (corners[0], corners[1])
+        let (from2, to2) = (from, to)
+        from2[axis] += LINE_WIDTH
+        to2[axis] += LINE_WIDTH
+        corners = [from, from2, to2, to]
+    }
+    for i in 1..corners.len() - 1 {
+        out.push(Tri { v: [corners[0], corners[i], corners[i + 1]], colour: o.colors[0] })
+    }
+    for i in 1..corners.len() - 1 {
+        out.push(Tri { v: [corners[0], corners[i + 1], corners[i]], colour: o.colors[1] })
+    }
+}
+
+/// Adds the visible triangles of one object, moved by `delta` (group animation).
+/// Whether the object is visible at all is for the caller to know.
+pub fn add_object(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8, paint: Paint, delta: [f32; 3]) {
+    let raw: Vec<Tri> = []
+    match o.obj_type {
+        1 => cube(mut raw, o, scale)
+        3 => rectangle(mut raw, o, scale)
+        t if t >= 4 && t <= 9 => pyramid(mut raw, o, scale)
+        t if t >= 10 && t <= 14 => polygon(mut raw, o, scale)
+        _ => {}
+    }
+    for t in raw {
+        if t.colour == 0 { continue }
+        let tri = t
+        tri.turn()
+        for i in 0u64..3 {
+            for a in 0u64..3 { tri.v[i][a] += delta[a] }
+        }
+        let pair = paint.pairs[(t.colour & 0x0F).to_u64()]
+        tri.colour = paint.ega(if pair != 0 { pair & 0x0F } else { t.colour })
+        if pair != 0 { tri.colour2 = paint.ega(pair >> 4) }
+        out.push(tri)
+    }
+}
+
+priv fn Paint.ega(p: Paint, colour: u8) -> u8 {
+    freescape.data.spfx_lookup(p.remaps, freescape.data.map_ega_color(p.color_map, colour & 0x0F))
+}
+
+/// Triangles whose front looks away from the middle of the object, and those that look in.
+priv fn facing(o: freescape.data.FObject) -> (u64, u64) {
+    let tris: Vec<Tri> = []
+    add_object(mut tris, o, 1, Paint { color_map: [] }, [0.0; 3])
+    let e = drawn_extent(o, 1)
+    let (out, inward) = (0u64, 0u64)
+    for t in tris {
+        let (a, b, c) = (t.v[0], t.v[1], t.v[2])
+        let u: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        let w: [f32; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+        let n: [f32; 3] = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+        let dot: f32 = 0.0
+        for k in 0u64..3 { dot += n[k] * (a[k] - (e.lo[k] + e.hi[k]) * 0.5) }
+        if dot > 0.0 { out += 1 } else if dot < 0.0 { inward += 1 }
+    }
+    (out, inward)
+}
+
+test "all faces of closed objects are clockwise from outside" {
+    let colors: Vec<u8> = [1, 2, 3, 4, 5, 6]
+    for t in [1u8, 4, 5, 6, 7, 8, 9] {
+        let o = freescape.data.FObject { obj_type: t, id: 1, pos: [10, 10, 10], size: [4, 4, 4], colors: colors.clone(), ordinates: [1, 1, 3, 3] }
+        let (out, inward) = facing(o)
+        assert out == 0
+        assert inward == 12
+    }
+}
+
+test "the clear colour is not drawn" {
+    let tris: Vec<Tri> = []
+    let o = freescape.data.FObject { obj_type: 1, id: 1, size: [1, 1, 1], colors: [0, 0, 0, 0, 0, 4] }
+    add_object(mut tris, o, 1, Paint { color_map: [] }, [0.0; 3])
+    assert tris.len() == 2
+}
+
+test "a dithered face carries both colours" {
+    let paint = Paint { color_map: [] }
+    paint.pairs[4] = 0x6F
+    let tris: Vec<Tri> = []
+    let o = freescape.data.FObject { obj_type: 3, id: 1, size: [1, 0, 1], colors: [4, 0] }
+    add_object(mut tris, o, 1, paint, [0.0; 3])
+    assert tris.len() == 2
+    assert tris[0].colour == 15
+    assert tris[0].colour2 == 6
+}

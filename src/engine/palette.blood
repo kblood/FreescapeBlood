@@ -1,0 +1,52 @@
+namespace freescape.engine
+
+// Port of crates/freescape-engine/src/palette.rs. Colours are the EGA palette after a
+// round trip through ScummVM's 16-bit surface: 0xAA red/blue is 172, 0x55 red/blue is 82.
+
+const LOW_RB: f32 = 172.0 / 255.0
+const LOW_G: f32 = 170.0 / 255.0
+const MID_RB: f32 = 82.0 / 255.0
+const MID_G: f32 = 85.0 / 255.0
+
+/// RGB 0..1 by EGA colour number.
+pub const EGA_RGB: [[f32; 3]; 16] = [
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, LOW_RB],
+    [0.0, LOW_G, 0.0],
+    [0.0, LOW_G, LOW_RB],
+    [LOW_RB, 0.0, 0.0],
+    [LOW_RB, 0.0, LOW_RB],
+    [LOW_RB, MID_G, 0.0],
+    [LOW_RB, LOW_G, LOW_RB],
+    [MID_RB, MID_G, MID_RB],
+    [MID_RB, MID_G, 1.0],
+    [MID_RB, 1.0, MID_RB],
+    [MID_RB, 1.0, 1.0],
+    [1.0, MID_G, MID_RB],
+    [1.0, MID_G, 1.0],
+    [1.0, 1.0, MID_RB],
+    [1.0, 1.0, 1.0],
+]
+
+/// The second colour of a dithered face as ScummVM shows it on a 16-bit surface: the packed
+/// 565 value read back as if it were 0xRRGGBB (red becomes green). Kept on purpose.
+pub fn stipple_quirk_565(c: [f32; 3]) -> [f32; 3] {
+    let r = (c[0] * 255.0).to_u32() >> 3
+    let g = (c[1] * 255.0).to_u32() >> 2
+    let b = (c[2] * 255.0).to_u32() >> 3
+    let packed = (r << 11) | (g << 5) | b
+    [(packed & 0xFF).to_f32() / 255.0, ((packed >> 8) & 0xFF).to_f32() / 255.0, 0.0]
+}
+
+/// A colour number of the game's files (low nibble) as RGB.
+pub fn file_colour(color_map: Vec<[u8; 4]>, colour: u8) -> [f32; 3] {
+    EGA_RGB[(freescape.data.map_ega_color(color_map, colour & 0x0F) % 16).to_u64()]
+}
+
+pub fn rgb_bytes(c: [f32; 3]) -> [u8; 3] {
+    [(c[0] * 255.0).to_u8(), (c[1] * 255.0).to_u8(), (c[2] * 255.0).to_u8()]
+}
+
+test "red stipple turns green on a 16-bit surface" {
+    assert rgb_bytes(stipple_quirk_565(EGA_RGB[4])) == [0, 168, 0]
+}

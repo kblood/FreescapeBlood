@@ -1,0 +1,122 @@
+namespace freescape.tools
+
+// The part of the dump about src/engine: every area's triangles, boxes and pictures, and
+// what the player's rules say at random places. Numbers are written as their exact bits.
+
+fn Out.f32(mut o: Out, v: f32) {
+    // + 0.0 makes minus zero and zero the same.
+    o.int((v + 0.0).to_bits().to_i64())
+}
+
+fn Out.f32s(mut o: Out, list: [f32]) { for v in list { o.f32(v) } }
+
+fn Out.solids(mut o: Out, name: str, list: Vec<freescape.engine.Solid>) {
+    for s in list {
+        o.word(name)
+        o.int(s.id.to_i64())
+        o.f32s(s.lo)
+        o.f32s(s.hi)
+        o.end()
+    }
+}
+
+fn Out.triangles(mut o: Out, name: str, list: Vec<freescape.engine.Tri>) {
+    for t in list {
+        o.word(name)
+        for v in t.v { o.f32s(v) }
+        o.int(t.colour.to_i64())
+        o.int(t.colour2.to_i64())
+        o.int(if t.closed { 1 } else { 0 })
+        o.end()
+    }
+}
+
+/// FreescapeBevy keeps triangles by colour, which decides between faces at equal depth.
+fn by_colour(tris: Vec<freescape.engine.Tri>) -> Vec<freescape.engine.Tri> {
+    let out: Vec<freescape.engine.Tri> = Vec.with_capacity(tris.len())
+    for c in 0u8..16 { for t in tris { if t.colour == c { out.push(t) } } }
+    out
+}
+
+/// A number from -half to half in steps of 1/16.
+fn Rng.spread(mut r: Rng, half: u64) -> f32 { (r.next() % (half * 32)).to_f32() / 16.0 - half.to_f32() }
+
+fn Out.engine(mut o: Out, g: freescape.engine.Game) {
+    let rng = Rng { state: 0x0FEDCBA987654321 }
+    let world = freescape.data.World.new(1)
+    g.start_states(mut world)
+    let plain = freescape.engine.Paint { color_map: g.castle.color_map.clone() }
+    for a in g.castle.areas {
+        let .Some(l) = g.level(a.area_id) else { return }
+        o.word("level")
+        o.int(l.area_id.to_i64())
+        o.word(l.name)
+        o.f32(l.floor_y)
+        o.f32s(l.sky)
+        o.f32s(l.usual_bg)
+        o.f32s(l.under_fire_bg)
+        o.end()
+        o.solids("collider", l.colliders)
+        o.solids("support", l.supports)
+        o.solids("volume", l.volumes)
+        for t in l.targets {
+            o.word("target")
+            o.f32s(t.solid.lo)
+            o.f32s(t.solid.hi)
+            o.f32(t.size)
+            o.bytes(if t.doorway { "doorway" } else { "plain" }, t.faces)
+            o.end()
+        }
+        let tris = by_colour(l.triangles(world, plain))
+        o.triangles("tri", tris)
+
+        // The same objects with dithering, remapped colours and moved.
+        let odd = freescape.engine.Paint { color_map: g.castle.color_map.clone() }
+        for c in 1u64..16 { if rng.next() % 2 == 0 { odd.pairs[c] = (rng.next() % 256).to_u8() } }
+        freescape.data.apply_spfx(mut odd.remaps, (rng.next() % 16).to_u8(), (rng.next() % 16).to_u8(), (rng.next() % 16).to_u8(), (rng.next() % 16).to_u8())
+        let delta: [f32; 3] = [rng.spread(9), rng.spread(9), rng.spread(9)]
+        let moved: Vec<freescape.engine.Tri> = []
+        for x in l.objects { freescape.engine.add_object(mut moved, x, l.scale, odd, delta) }
+        o.triangles("odd", by_colour(moved))
+
+        let middle = l.middle()
+        for e in 0u64..256 {
+            let from: [f32; 3] = [rng.spread(60), rng.spread(20), rng.spread(60)]
+            o.word("arrive")
+            o.f32s(g.arrive(l, e.to_u8(), from))
+            o.end()
+        }
+        for _ in 0u64..if l.volumes.is_empty() { 0u64 } else { 200 } {
+            // Beside or inside one object, looking at another.
+            let near = l.volumes[rng.next() % l.volumes.len()]
+            let there = l.volumes[rng.next() % l.volumes.len()]
+            let p: [f32; 3] = [near.lo[0] + rng.spread(3), near.lo[1] + rng.spread(3), near.lo[2] + rng.spread(3)]
+            o.word("at")
+            for step in [freescape.engine.NO_STEP, p[1] + freescape.engine.STEP_UP] {
+                o.int(if freescape.engine.blocked_by(l.colliders, p[1], p[0], p[2], 5.0, step) is .Some(id) { id.to_i64() } else { -1 })
+            }
+            o.f32s(freescape.engine.push_out(l.colliders, p))
+            o.f32s(freescape.engine.separate_from_walls(l.colliders, p, 0.094))
+            let dir: [f32; 3] = [0.0; 3]
+            for k in 0u64..3 { dir[k] = (there.lo[k] + there.hi[k]) * 0.5 - p[k] }
+            if freescape.engine.aim(l.targets, world, l.area_id, p, dir, 256.0) is .Some(h) {
+                o.word("hit")
+                o.int(h.id.to_i64())
+                o.f32(h.distance)
+            }
+            o.end()
+        }
+
+        for n in 0u64..4 {
+            let camera = freescape.engine.Camera { pos: middle, yaw: 25.0 + n.to_f32() * 90.0, pitch: n.to_f32() * 20.0 - 40.0 }
+            let view = camera.matrix(1.6)
+            let picture = freescape.engine.Raster.new(160, 100, freescape.engine.rgb_bytes(l.sky))
+            picture.draw(tris, view)
+            o.word("matrix")
+            for row in view.m { o.f32s(row) }
+            o.end()
+            if n == 0 && a.area_id == 1 { o.digest("file", .Some(picture.bmp())) }
+            o.digest("picture", .Some(picture.rgb))
+        }
+    }
+}

@@ -1,0 +1,191 @@
+namespace freescape.engine
+
+// Port of crates/freescape-engine/src/raster.rs: draws on the CPU, without window or GPU,
+// for looking at a view and for comparing it with FreescapeBevy pixel by pixel.
+
+/// Rows of a 4x4 matrix for column vectors.
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [[f32; 4]; 4]
+}
+
+pub fn Mat4.times(a: Mat4, b: Mat4) -> Mat4 {
+    let r: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            let s: f32 = 0.0
+            for k in 0u64..4 { s += a.m[i][k] * b.m[k][j] }
+            r[i][j] = s
+        }
+    }
+    Mat4 { m: r }
+}
+
+pub fn Mat4.apply(a: Mat4, p: [f32; 3]) -> [f32; 4] {
+    let r: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 { r[i] = a.m[i][0] * p[0] + a.m[i][1] * p[1] + a.m[i][2] * p[2] + a.m[i][3] }
+    r
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub pos: [f32; 3]
+    /// Degrees. 0 looks along -z, more turns towards -x.
+    pub yaw: f32 = 0.0
+    /// Degrees. More looks up.
+    pub pitch: f32 = 0.0
+    /// Degrees from top to bottom.
+    pub fov: f32 = 70.0
+}
+
+const DEGREE: f32 = std.f32.PI / 180.0
+const NEAR: f32 = 0.1
+const FAR: f32 = 2000.0
+
+/// World to clip space, z from -w to w (OpenGL).
+pub fn Camera.matrix(c: Camera, aspect: f32) -> Mat4 {
+    let f = 1.0 / (c.fov * DEGREE * 0.5).tan()
+    let depth = NEAR - FAR
+    let projection = Mat4 { m: [
+        [f / aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, (FAR + NEAR) / depth, (2.0 * FAR * NEAR) / depth],
+        [0.0, 0.0, -1.0, 0.0],
+    ] }
+    let (sy, cy) = (-(c.yaw * DEGREE)).sin_cos()
+    let (sp, cp) = (-(c.pitch * DEGREE)).sin_cos()
+    let turn = Mat4 { m: [[cy, 0.0, sy, 0.0], [0.0, 1.0, 0.0, 0.0], [-sy, 0.0, cy, 0.0], [0.0, 0.0, 0.0, 1.0]] }
+    let tilt = Mat4 { m: [[1.0, 0.0, 0.0, 0.0], [0.0, cp, -sp, 0.0], [0.0, sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]] }
+    let shift = Mat4 { m: [[1.0, 0.0, 0.0, -c.pos[0]], [0.0, 1.0, 0.0, -c.pos[1]], [0.0, 0.0, 1.0, -c.pos[2]], [0.0, 0.0, 0.0, 1.0]] }
+    projection.times(tilt.times(turn.times(shift)))
+}
+
+/// A picture, top row first, with the depth of every pixel.
+pub struct Raster {
+    pub w: u64
+    pub h: u64
+    pub rgb: Vec<u8>
+    depth: Vec<f32>
+}
+
+pub fn Raster.new(w: u64, h: u64, sky: [u8; 3]) -> Raster {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for _ in 0..w * h { rgb.push_bytes(sky) }
+    Raster { w: w, h: h, rgb: rgb, depth: Vec.filled<f32>(w * h, std.f32.INFINITY) }
+}
+
+/// Draws the triangles over what is there; the nearest wins, the first where equal.
+pub fn Raster.draw(mut r: Raster, tris: Vec<Tri>, view: Mat4) {
+    for t in tris {
+        let clip: Vec<[f32; 4]> = clip_near([view.apply(t.v[0]), view.apply(t.v[1]), view.apply(t.v[2])])
+        if clip.len() < 3 { continue }
+        let rgb = rgb_bytes(EGA_RGB[(t.colour % 16).to_u64()])
+        let screen: Vec<[f32; 3]> = []
+        for v in clip {
+            if v[3] <= 0.000001 { break }
+            screen.push([
+                (v[0] / v[3] + 1.0) * 0.5 * r.w.to_f32(),
+                (1.0 - v[1] / v[3]) * 0.5 * r.h.to_f32(),
+                v[2] / v[3],
+            ])
+        }
+        if screen.len() < clip.len() { continue }
+        for i in 1..screen.len() - 1 { r.fill(screen[0], screen[i], screen[i + 1], rgb) }
+    }
+}
+
+/// Cuts a triangle at the near plane: 0, 3 or 4 corners.
+priv fn clip_near(v: [[f32; 4]; 3]) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = Vec.with_capacity(4)
+    for i in 0u64..3 {
+        let a = v[i]
+        let b = v[(i + 1) % 3]
+        let da = a[2] + a[3]
+        let db = b[2] + b[3]
+        if da >= 0.0 { out.push(a) }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db)
+            out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]), a[3] + t * (b[3] - a[3])])
+        }
+    }
+    out
+}
+
+priv fn Raster.fill(mut r: Raster, a: [f32; 3], b: [f32; 3], c: [f32; 3], rgb: [u8; 3]) {
+    // Conversion to unsigned stops at 0, so what lies left or above starts at the edge.
+    let x0 = a[0].min(b[0]).min(c[0]).floor().to_u64()
+    let y0 = a[1].min(b[1]).min(c[1]).floor().to_u64()
+    let x1 = a[0].max(b[0]).max(c[0]).ceil().min(r.w.to_f32()).to_u64()
+    let y1 = a[1].max(b[1]).max(c[1]).ceil().min(r.h.to_f32()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+    if area.abs() < 0.000000001 { return }
+    let scale = 1.0 / area
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5
+            let w0 = ((b[0] - px) * (c[1] - py) - (c[0] - px) * (b[1] - py)) * scale
+            let w1 = ((c[0] - px) * (a[1] - py) - (a[0] - px) * (c[1] - py)) * scale
+            let w2 = 1.0 - w0 - w1
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = w0 * a[2] + w1 * b[2] + w2 * c[2]
+                let at = y * r.w + x
+                if z < r.depth[at] {
+                    r.depth[at] = z
+                    for k in 0u64..3 { r.rgb[at * 3 + k] = rgb[k] }
+                }
+            }
+        }
+    }
+}
+
+/// The picture as a 24-bit BMP file.
+pub fn Raster.bmp(r: Raster) -> Vec<u8> {
+    let row = (r.w * 3 + 3) / 4 * 4
+    let size = row * r.h
+    let b = std.bytes.Bytes.new()
+    b.push_str("BM")
+    b.push_u32_le((54 + size).to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    b.push_u32_le(40)
+    b.push_u32_le(r.w.to_u32())
+    b.push_u32_le(r.h.to_u32())
+    b.push_u16_le(1)
+    b.push_u16_le(24)
+    b.push_u32_le(0)
+    b.push_u32_le(size.to_u32())
+    for _ in 0u64..4 { b.push_u32_le(0) }
+    for up in 0..r.h {
+        let at = (r.h - 1 - up) * r.w * 3
+        for x in 0..r.w {
+            b.push_byte(r.rgb[at + x * 3 + 2])
+            b.push_byte(r.rgb[at + x * 3 + 1])
+            b.push_byte(r.rgb[at + x * 3])
+        }
+        for _ in r.w * 3..row { b.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "the nearer triangle covers the farther one and the sky stays around them" {
+    let near = Tri { v: [[-0.5, -0.5, -2.0], [0.5, -0.5, -2.0], [0.0, 0.5, -2.0]], colour: 15 }
+    let far = Tri { v: [[-9.0, -9.0, -5.0], [9.0, -9.0, -5.0], [0.0, 9.0, -5.0]], colour: 2 }
+    let r = Raster.new(64, 64, [1, 2, 3])
+    r.draw([near, far], Camera { pos: [0.0; 3] }.matrix(1.0))
+    let middle: u64 = (32 * 64 + 32) * 3
+    assert r.rgb[middle] == 255
+    assert r.rgb[(60 * 64 + 32) * 3 + 1] == 170
+    assert r.rgb[0] == 1
+}
+
+test "a triangle behind the camera is not drawn and one across the near plane is cut" {
+    let r = Raster.new(16, 16, [0, 0, 0])
+    let view = Camera { pos: [0.0; 3] }.matrix(1.0)
+    r.draw([Tri { v: [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]], colour: 15 }], view)
+    assert r.rgb == Vec.filled<u8>(16 * 16 * 3, 0)
+    r.draw([Tri { v: [[-5.0, -1.0, 2.0], [5.0, -1.0, 2.0], [0.0, -1.0, -9.0]], colour: 15 }], view)
+    assert r.rgb[(14 * 16 + 8) * 3] == 255
+    assert r.rgb[(2 * 16 + 8) * 3] == 0
+}
