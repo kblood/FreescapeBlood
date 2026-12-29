@@ -1,0 +1,86 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/lang.rs (Castle Master DOS language file, CML*).
+// Strings start at a given offset, end at a byte <= 1, bytes > 0xF0 become spaces.
+// Bytes 0x80..=0xF0 are invalid UTF-8 on their own; the Rust port turns each into
+// U+FFFD (from_utf8_lossy), and this port does the same.
+
+pub fn read_lang_strings(data: [u8], start_offset: u64, max_strings: u64) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = Vec.new()
+    let pos: u64 = start_offset
+    let n: u64 = 0
+    while n < max_strings && pos < data.len() {
+        let buf = std.bytes.Bytes.new()
+        let done = false
+        while !done && pos < data.len() {
+            let c = data[pos]
+            pos += 1
+            if c <= 1 {
+                done = true
+            } else {
+                let ch: u8 = if c > 0xF0 { 0x20 } else { c }
+                if ch < 0x80 {
+                    buf.push_byte(ch)
+                } else {
+                    buf.push_bytes([0xEFu8, 0xBFu8, 0xBDu8])
+                }
+                if buf.len() > 4096 {
+                    done = true
+                }
+            }
+        }
+        out.push(buf.to_str()?)
+        n += 1
+    }
+    out
+}
+
+pub fn resolve_area_name(strings: [str], area_id: u8, name_index: u8) -> Option<str> {
+    if area_id == 255 {
+        return .Some("GLOBAL")
+    }
+    let idx: u64 = 41 + name_index.to_u64()
+    if idx < strings.len() {
+        .Some(strings[idx].clone())
+    } else {
+        .None
+    }
+}
+
+test "read_lang_strings splits on terminators and stops at 0x01" {
+    let data = Vec.filled<u8>(0x11, 0)
+    data.push(0x48)
+    data.push(0x49)
+    data.push(0x01)
+    data.push(0x4F)
+    data.push(0x4B)
+    let s = read_lang_strings(data.view_of(), 0x11, 10)?
+    assert s.len() == 2
+    assert s[0] == "HI"
+    assert s[1] == "OK"
+}
+
+test "read_lang_strings replaces bytes above 0xF0 with a space" {
+    let data = Vec.filled<u8>(0x11, 0)
+    data.push(0x41)
+    data.push(0xF5)
+    data.push(0x42)
+    data.push(0x01)
+    let s = read_lang_strings(data.view_of(), 0x11, 1)?
+    assert s[0] == "A B"
+}
+
+test "resolve_area_name maps area 255 to GLOBAL and offsets by 41" {
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < 41 {
+        names.push("x")
+        i += 1
+    }
+    names.push("AREA_A")
+    names.push("AREA_B")
+    assert resolve_area_name(names.view_of(), 1, 0).unwrap_or("") == "AREA_A"
+    assert resolve_area_name(names.view_of(), 1, 1).unwrap_or("") == "AREA_B"
+    assert resolve_area_name(names.view_of(), 255, 0).unwrap_or("") == "GLOBAL"
+    assert resolve_area_name(names.view_of(), 1, 100).is_none()
+}
