@@ -1,13 +1,175 @@
 namespace freescape.engine
 
-/// Runs one program and carries out what it asks for. True if the area is to change.
-pub fn Play.run(mut p: Play, g: Game, program: Vec<freescape.data.FclInstruction>, trigger: freescape.data.Condition) -> bool { false }
+// Port of run_stream, run_area_and_global and apply_goto in crates/freescape-engine/src/main.rs,
+// and of the cinematic pacing at the top of player_control. Effects are applied in the
+// original's order: sounds, colour remaps, the PRINT message, STARTANIM, then the cinematic.
 
-/// Runs the area's conditions, then the global ones.
-pub fn Play.run_conditions(mut p: Play, g: Game, trigger: freescape.data.Condition) {}
+/// Seconds between the hops of a cinematic (vr-fcl.js).
+const CINEMATIC_STEP_SECS: f32 = 0.15
+
+/// Runs one program and carries out what it asks for. True if the area is to change.
+pub fn Play.run(mut p: Play, g: Game, program: Vec<freescape.data.FclInstruction>, trigger: freescape.data.Condition) -> bool {
+    if program.is_empty() { return false }
+    p.world.current_area = p.level.area_id
+    let fx = freescape.data.execute_stream(program, trigger, mut p.world, mut p.state)
+    if !fx.executed { return false }
+    if !fx.mutated.is_empty() { p.changed = true }
+    if !fx.sounds.is_empty() {
+        p.hush = true
+        p.sounds.clear()
+        for s in fx.sounds { p.sounds.push(s.id) }
+    }
+    let cinematic = p.state.cinematic.take()
+    let has_goto = !p.state.gotos.is_empty()
+    let printed_last: Option<u8> = if p.state.printed.is_empty() { .None } else { .Some(p.state.printed[p.state.printed.len() - 1]) }
+    let area = p.level.area_id
+    if !fx.spfx.is_empty() {
+        if g.castle.area(area) is .Some(hdr) {
+            for r in fx.spfx {
+                freescape.data.apply_spfx(mut p.remaps[area.to_u64()], hdr.usual_bg, hdr.under_fire_bg, r.from, r.to)
+            }
+            p.changed = true
+        }
+    }
+    if printed_last is .Some(n) { p.say(g.message(n), 5.0) }
+    for target in fx.anims { p.start_group(target) }
+    // The cinematic owns the stream: no goto is applied here.
+    let .Some(cin) = cinematic else { return has_goto }
+    p.cinematic = .Some(Cinematic { steps: cin.steps, next: 0, wait: 0.0, program: program.clone(), trailing_from: cin.trailing_from, trigger: trigger })
+    true
+}
+
+/// Runs the current area's conditions, then the global ones. Each one that gives a GOTO makes it pending.
+pub fn Play.run_conditions(mut p: Play, g: Game, trigger: freescape.data.Condition) {
+    let blocks = p.level.conditions.clone()
+    for block in blocks {
+        if p.run(g, block, trigger) { p.take_goto() }
+    }
+    for block in g.conditions {
+        if p.run(g, block, trigger) { p.take_goto() }
+    }
+}
 
 /// Makes the program's first GOTO the pending one.
-pub fn Play.take_goto(mut p: Play) {}
+pub fn Play.take_goto(mut p: Play) {
+    if p.state.gotos.is_empty() { return }
+    let first = p.state.gotos[0]
+    p.goto = .Some(first)
+    p.state.gotos.clear()
+}
 
-/// Shows the next hop of a cinematic when its time has come.
-pub fn Play.tick_cinematic(mut p: Play, g: Game, dt: f32) {}
+/// Shows the next hop of a cinematic when its time has come. After the last hop the tail runs.
+pub fn Play.tick_cinematic(mut p: Play, g: Game, dt: f32) {
+    let .Some(c) = p.cinematic.take() else { return }
+    c.wait -= dt
+    if c.wait > 0.0 {
+        p.cinematic = .Some(c)
+        return
+    }
+    let hop = c.steps[c.next]
+    c.next += 1
+    p.goto = .Some(hop)
+    if c.next < c.steps.len() {
+        c.wait = CINEMATIC_STEP_SECS
+        p.cinematic = .Some(c)
+        return
+    }
+    let len = c.program.len()
+    let from = if c.trailing_from < len { c.trailing_from } else { len }
+    if from < len {
+        let tail = Vec.slice(c.program, from, len)
+        p.run(g, tail, c.trigger)
+        p.take_goto()
+    }
+}
+
+priv fn stream_test_game(usual: u8, under: u8) -> Game {
+    let header = freescape.data.AreaHeader { offset: 0, flags: 0, object_count: 0, area_id: 1, c_ptr: 0, scale: 1, usual_bg: usual, under_fire_bg: under, paper: 0, ink: 0, name_index: 0, extra_colors: [0u8, 0, 0, 0] }
+    Game { db: [], castle: freescape.data.CastleDb { number_of_areas: 1, start_area: 1, start_entrance: 0, color_map: [], areas: [header] }, strings: [], shared: [], riddles: [], conditions: [] }
+}
+
+priv fn stream_test_play() -> Play {
+    let world = freescape.data.World.new(1)
+    world.add_area(1)
+    let level = Level { area_id: 1, name: "test", scale: 1, objects: [], scenery: [], colliders: [], supports: [], volumes: [], targets: [], conditions: [], floor_y: 0.0, sky: [0.0, 0.0, 0.0], usual_bg: [0.0, 0.0, 0.0], under_fire_bg: [0.0, 0.0, 0.0] }
+    Play { state: freescape.data.FclState.new(), world: world, level: level, remaps: Vec.filled<Vec<freescape.data.Remap>>(256, []) }
+}
+
+priv fn hop_id(p: Play) -> u8 {
+    if p.goto is .Some(q) { q.id } else { 0 }
+}
+
+priv fn cinematic_next(p: Play) -> u64 {
+    if p.cinematic is .Some(c) { c.next } else { 99 }
+}
+
+test "a print is recorded and nothing is pending" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    assert !p.run(g, freescape.data.parse_fcl([34, 7]), .Collided)
+    assert p.state.printed.len() == 1
+    assert p.state.printed[0] == 7
+    assert p.goto.is_none()
+}
+
+test "an unmet trigger and an empty program run nothing" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    let none: Vec<freescape.data.FclInstruction> = []
+    assert !p.run(g, none, .Collided)
+    assert !p.run(g, freescape.data.parse_fcl([0x8C, 5]), .Collided)
+    assert p.world.object(1, 5).is_none()
+    assert p.state.bits[5] == 0
+}
+
+test "the first of two GOTOs becomes the pending one" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    assert p.run(g, freescape.data.parse_fcl([18, 2, 3, 34, 1, 18, 4, 5]), .Collided)
+    p.take_goto()
+    assert p.goto is .Some(q) && q.area == 2 && q.id == 3
+    assert p.state.gotos.is_empty()
+}
+
+test "a sound run cuts the old sounds and queues its own" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    p.sounds.push(1)
+    p.run(g, freescape.data.parse_fcl([15, 4, 28, 9]), .Collided)
+    assert p.hush
+    assert p.sounds.len() == 2
+    assert p.sounds[0] == 4
+    assert p.sounds[1] == 9
+}
+
+test "a colour remap changes the area and the under-fire background replaces the usual one" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    p.changed = false
+    p.run(g, freescape.data.parse_fcl([25, 0x37]), .Collided)
+    assert p.changed
+    assert freescape.data.spfx_lookup(p.remaps[1], 3) == 7
+    p.run(g, freescape.data.parse_fcl([25, 0x01]), .Collided)
+    assert freescape.data.spfx_lookup(p.remaps[1], 5) == 9
+}
+
+test "a cinematic of three hops shows each 0.15 s apart and runs the tail after the last" {
+    let p = stream_test_play()
+    let g = stream_test_game(5, 9)
+    let program = freescape.data.parse_fcl([18, 7, 1, 26, 18, 7, 2, 26, 18, 7, 3, 34, 5])
+    assert p.run(g, program, .Collided)
+    assert cinematic_next(p) == 0
+    p.tick_cinematic(g, 0.0)
+    assert hop_id(p) == 1
+    assert cinematic_next(p) == 1
+    p.tick_cinematic(g, 0.1)
+    assert cinematic_next(p) == 1
+    p.tick_cinematic(g, 0.1)
+    assert hop_id(p) == 2
+    assert cinematic_next(p) == 2
+    p.tick_cinematic(g, 0.2)
+    assert hop_id(p) == 3
+    assert p.cinematic.is_none()
+    assert p.state.printed.len() == 1
+    assert p.state.printed[0] == 5
+}

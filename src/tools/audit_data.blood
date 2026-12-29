@@ -1,0 +1,262 @@
+namespace freescape.tools.audit
+
+// The data checks of --smoke-exec-all, --smoke-messages, --smoke-fcl-coverage, --smoke-activate,
+// --smoke-counts and --smoke-anims: they read the game's objects and FCL programs as they are
+// in the files, without the ghost import.
+
+/// Opcodes the VM runs (the explicit arms of fcl_vm.rs).
+const VM_HANDLED: [u8; 33] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 28, 29, 30, 31, 32, 33, 34, 37, 44, 45, 46, 47]
+/// Opcodes handled outside the VM, each one documented in the original's check.
+const ELSEWHERE: [u8; 12] = [0, 21, 22, 26, 27, 35, 39, 40, 41, 42, 43, 48]
+
+/// Whether the list holds the id.
+fn holds_id(list: [u8], id: u8) -> bool {
+    for x in list {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Whether a program has an instruction under ACTIVATED.
+priv fn activated(program: Vec<freescape.data.FclInstruction>) -> bool {
+    for i in program {
+        if i.condition == freescape.data.Condition.Activated { return true }
+    }
+    false
+}
+
+/// The world a real area presents to a program: the area's objects in their default states, and
+/// the area and the global room (255) known. Every other area is unknown.
+priv fn real_world(area: u8, objects: Vec<freescape.data.FObject>) -> freescape.data.World {
+    let w = freescape.data.World.new(area)
+    w.add_area(area)
+    w.add_area(255)
+    for o in objects {
+        w.set_object(area, o.id, freescape.data.ObjState { invisible: false, destroyed: false })
+    }
+    w
+}
+
+/// --smoke-exec-all: every program of the game, under each trigger, on the area's real objects.
+/// The original catches a panic per run; here a trap stops the whole audit instead.
+fn check_exec_all(mut r: Report, g: freescape.engine.Game) {
+    let triggers: Vec<freescape.data.Condition> = [.Collided, .Shot, .Activated, .Timeout]
+    let runs = 0u64
+    let with_effect = 0u64
+    for a in g.castle.areas {
+        let .Some(objects) = freescape.data.parse_area_objects(g.db, a.offset, a.object_count) else { continue }
+        for o in objects {
+            if o.fcl_bytes.is_empty() { continue }
+            let program = freescape.data.parse_fcl(o.fcl_bytes)
+            for t in triggers {
+                runs += 1
+                let world = real_world(a.area_id, objects)
+                let state = freescape.data.FclState.new()
+                let fx = freescape.data.execute_stream(program, t, mut world, mut state)
+                if fx.executed { with_effect += 1 }
+            }
+        }
+    }
+    r.result("exec-all", "$runs program/trigger runs finished, $with_effect ran an instruction", true)
+}
+
+/// Checks the PRINT operands of one program: each must name a string or a riddle line.
+priv fn scan_prints(g: freescape.engine.Game, program: Vec<freescape.data.FclInstruction>, label: str, mut hist: Vec<u64>, mut bad: Vec<str>) {
+    for i in program {
+        if i.opcode != 34 { continue }
+        let msg = i.source
+        hist[msg.to_u64()] += 1
+        let ok = if msg < 129 {
+            msg.to_u64() < g.strings.len()
+        } else {
+            msg.to_u64() - 129 < g.riddles.len() && !g.riddles[msg.to_u64() - 129].lines.is_empty()
+        }
+        if !ok { bad.push("msg $msg @ $label") }
+    }
+}
+
+/// --smoke-messages: every PRINT id must resolve. Msg < 129 is a string, the rest riddles.
+fn check_messages(mut r: Report, g: freescape.engine.Game) {
+    let hist: Vec<u64> = Vec.filled<u64>(256, 0)
+    let bad: Vec<str> = []
+    for a in g.castle.areas {
+        if freescape.data.parse_area_objects(g.db, a.offset, a.object_count) is .Some(objects) {
+            for o in objects {
+                scan_prints(g, freescape.data.parse_fcl(o.fcl_bytes), "a${a.area_id}/o${o.id}", mut hist, mut bad)
+            }
+        }
+        for block in freescape.data.parse_area_conditions(g.db, a.offset, a.c_ptr) {
+            scan_prints(g, freescape.data.parse_fcl(block), "area ${a.area_id}", mut hist, mut bad)
+        }
+    }
+    for gi in 0u64..g.conditions.len() {
+        scan_prints(g, g.conditions[gi], "global $gi", mut hist, mut bad)
+    }
+    let ids = 0u64
+    let prints = 0u64
+    for k in 0u64..256 {
+        if hist[k] > 0 {
+            ids += 1
+            prints += hist[k]
+        }
+    }
+    r.result("messages", "$ids distinct PRINT ids in $prints operands (strings ${g.strings.len()}, riddles ${g.riddles.len()}), ${bad.len()} unresolvable", bad.len() == 0)
+    for k in 0u64..bad.len() {
+        if k == 20 { break }
+        r.line("  ${bad[k]}")
+    }
+}
+
+/// Counts the instructions of one program by opcode (mod 64) and returns how many there are.
+priv fn tally(program: Vec<freescape.data.FclInstruction>, mut hist: Vec<u64>) -> u64 {
+    for i in program {
+        hist[i.opcode.to_u64() % 64] += 1
+    }
+    program.len()
+}
+
+/// --smoke-fcl-coverage: every opcode in the data is run by the VM or documented as handled
+/// elsewhere. An unknown one is a gap.
+fn check_fcl_coverage(mut r: Report, g: freescape.engine.Game) {
+    let hist: Vec<u64> = Vec.filled<u64>(64, 0)
+    let programs = 0u64
+    let instrs = 0u64
+    for a in g.castle.areas {
+        if freescape.data.parse_area_objects(g.db, a.offset, a.object_count) is .Some(objects) {
+            for o in objects {
+                if !o.fcl_bytes.is_empty() { programs += 1 }
+                instrs += tally(freescape.data.parse_fcl(o.fcl_bytes), mut hist)
+            }
+        }
+        for block in freescape.data.parse_area_conditions(g.db, a.offset, a.c_ptr) {
+            instrs += tally(freescape.data.parse_fcl(block), mut hist)
+        }
+    }
+    for block in g.conditions {
+        instrs += tally(block, mut hist)
+    }
+    let unknown: Vec<str> = []
+    for op in 0u64..64 {
+        if hist[op] == 0 { continue }
+        let code = op.to_u8()
+        if !holds_id(VM_HANDLED, code) && !holds_id(ELSEWHERE, code) {
+            unknown.push("UNHANDLED op $op x${hist[op]}")
+        }
+    }
+    r.result("fcl-coverage", "$programs programs, $instrs instructions, ${unknown.len()} unknown opcodes", unknown.len() == 0)
+    for u in unknown {
+        r.line("  $u")
+    }
+}
+
+/// --smoke-activate (informational): which programs run when something is shot or used.
+fn check_activate(mut r: Report, g: freescape.engine.Game) {
+    let total = 0u64
+    let hittable = 0u64
+    let area_blocks = 0u64
+    let global_blocks = 0u64
+    for a in g.castle.areas {
+        if freescape.data.parse_area_objects(g.db, a.offset, a.object_count) is .Some(objects) {
+            for o in objects {
+                if o.obj_type == 0 || o.fcl_bytes.is_empty() { continue }
+                if !activated(freescape.data.parse_fcl(o.fcl_bytes)) { continue }
+                total += 1
+                if o.obj_type >= 1 && o.obj_type <= 14 { hittable += 1 }
+            }
+        }
+        for block in freescape.data.parse_area_conditions(g.db, a.offset, a.c_ptr) {
+            if activated(freescape.data.parse_fcl(block)) { area_blocks += 1 }
+        }
+    }
+    for block in g.conditions {
+        if activated(block) { global_blocks += 1 }
+    }
+    r.result("activate", "$total objects with ACTIVATED programs, $hittable ray-hittable, ${total - hittable} not, $area_blocks area blocks, $global_blocks global blocks", true)
+}
+
+/// --smoke-counts: the room and object totals the golden reference fixes (104 areas, 2533 raw
+/// objects = 2125 golden + 408 entrances).
+fn check_counts(mut r: Report, g: freescape.engine.Game) {
+    let raw = 0u64
+    let entrances = 0u64
+    let golden = 0u64
+    let bad = 0u64
+    for a in g.castle.areas {
+        let .Some(objects) = freescape.data.parse_area_objects(g.db, a.offset, a.object_count) else {
+            bad += 1
+            continue
+        }
+        let here = 0u64
+        for o in objects {
+            if o.obj_type == 0 { here += 1 }
+        }
+        raw += objects.len()
+        entrances += here
+        golden += objects.len() - here
+    }
+    let areas = g.castle.areas.len()
+    let ok = bad == 0 && areas == 104 && raw == 2533 && entrances == 408 && golden == 2125
+    r.result("counts", "$areas areas, raw $raw = golden $golden + entrances $entrances, $bad parse failures", ok)
+}
+
+/// Whether the target of a STARTANIM is a group or a child of the area `area`.
+priv fn resolves(ids: Vec<u8>, groups: Vec<Vec<u8>>, children: Vec<Vec<u8>>, area: u8, t: u8) -> bool {
+    for k in 0u64..ids.len() {
+        if ids[k] == area { return holds_id(groups[k], t) || holds_id(children[k], t) }
+    }
+    false
+}
+
+/// --smoke-anims (informational): every STARTANIM target should name a group or a child of its
+/// area. A target that does not is a silent no-op in both references.
+fn check_anims(mut r: Report, g: freescape.engine.Game) {
+    let area_ids: Vec<u8> = []
+    let area_groups: Vec<Vec<u8>> = []
+    let area_children: Vec<Vec<u8>> = []
+    let all_groups: Vec<u8> = []
+    let all_children: Vec<u8> = []
+    for a in g.castle.areas {
+        if freescape.data.parse_area_objects(g.db, a.offset, a.object_count) is .Some(objects) {
+            let gids: Vec<u8> = []
+            let kids: Vec<u8> = []
+            for o in objects {
+                if o.obj_type != 15 { continue }
+                gids.push(o.id)
+                for k in o.child_ids { kids.push(k) }
+            }
+            for x in gids { all_groups.push(x) }
+            for x in kids { all_children.push(x) }
+            area_ids.push(a.area_id)
+            area_groups.push(gids)
+            area_children.push(kids)
+        }
+    }
+    let total = 0u64
+    let bad = 0u64
+    for a in g.castle.areas {
+        if freescape.data.parse_area_objects(g.db, a.offset, a.object_count) is .Some(objects) {
+            for o in objects {
+                for i in freescape.data.parse_fcl(o.fcl_bytes) {
+                    if i.opcode != 37 { continue }
+                    total += 1
+                    if !resolves(area_ids, area_groups, area_children, a.area_id, i.source) { bad += 1 }
+                }
+            }
+        }
+        for block in freescape.data.parse_area_conditions(g.db, a.offset, a.c_ptr) {
+            for i in freescape.data.parse_fcl(block) {
+                if i.opcode != 37 { continue }
+                total += 1
+                if !resolves(area_ids, area_groups, area_children, a.area_id, i.source) { bad += 1 }
+            }
+        }
+    }
+    for block in g.conditions {
+        for i in block {
+            if i.opcode != 37 { continue }
+            total += 1
+            if !holds_id(all_groups, i.source) && !holds_id(all_children, i.source) { bad += 1 }
+        }
+    }
+    r.result("anims", "$total STARTANIM targets, ${all_groups.len()} groups, ${all_children.len()} child slots, $bad unresolvable", true)
+}

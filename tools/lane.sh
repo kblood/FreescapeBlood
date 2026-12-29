@@ -16,8 +16,10 @@ case $lane in
     host) own="native/fs_host.c src/tools/hosttest.blood" ;;
     hud) own="src/app/hud.blood" ;;
     sound) own="src/engine/sfx.blood native/fs_audio.c src/tools/sounds.blood" ;;
-    audit) own=$(ls src/tools/audit*.blood 2>/dev/null || true) ;;
+    audit) own=$(ls src/tools/audit*.blood) ;;
     app) own="src/app/main.blood src/app/data.blood" ;;
+    # Everything as it lies.
+    all) own=$(git ls-files -mo --exclude-standard src native || true) ;;
     *) echo "no lane $lane"; exit 2 ;;
 esac
 dir=target/lanes/$lane

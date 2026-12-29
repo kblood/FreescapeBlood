@@ -1,0 +1,23 @@
+namespace freescape.tools.picture
+
+// Writes one picture of an area as a 640 x 400 BMP, drawn on the CPU (freescape.engine.Raster), to
+// look at the geometry without a window. Use: picture DATA_DIR AREA YAW OUT.bmp (YAW in degrees).
+// The eye stands in the middle of the area; the sky is not drawn.
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 4 { return 2 }
+    let .Some(g) = freescape.app.open_game(args[0].clone())? else { return 1 }
+    let area = std.num.parse_u8(args[1])?
+    let yaw = std.num.parse_f32(args[2])?
+    let .Some(start) = freescape.engine.Play.new(g) else { return 1 }
+    let p = start
+    let .Some(level) = g.level(area) else { return 1 }
+    p.level = level
+    p.pos = p.level.middle()
+    let cam = freescape.engine.Camera { pos: p.pos, yaw: yaw }
+    let r = freescape.engine.Raster.new(640, 400, freescape.engine.rgb_bytes(p.backdrop()))
+    r.draw(p.triangles(g), cam.matrix(640.0 / 400.0))
+    std.sys.Fs.write(args[3].clone(), freescape.engine.Raster.bmp(r))?
+    0
+}

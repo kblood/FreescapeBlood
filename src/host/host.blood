@@ -36,7 +36,7 @@ pub extern service Native {
     fn extra(vertices: [Vertex]) = "fs_extra";
     /// Starts a frame. `matrix`: world to clip, 16 numbers, row by row, z from -w to w.
     fn begin(matrix: [f32], backdrop: u32) = "fs_begin";
-    /// Sky behind the scene: RGBA picture repeated round the horizon. Empty = none.
+    /// Sky behind the scene: RGBA picture that stands on each of four walls round the eye. Empty = none.
     fn sky(rgba: [u8], width: i32, height: i32) = "fs_sky";
     /// The border art, RGBA; drawn by `border`.
     fn border_art(rgba: [u8], width: i32, height: i32) = "fs_border_art";

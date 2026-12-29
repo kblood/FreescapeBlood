@@ -1,0 +1,53 @@
+namespace freescape.tools.sounds
+
+// Writes the sounds 1 to 13 as 16-bit mono WAV files, to listen to them. Use: sounds OUT_DIR
+
+/// One sample from -1 to 1 as a 16-bit little-endian value.
+priv fn wav_sample(mut b: std.bytes.Bytes, s: f32) {
+    let q = std.f32.clamp(s * 32767.0, -32768.0, 32767.0).round().to_i64()
+    b.push_u16_le(if q < 0 { (q + 65536).to_u16() } else { q.to_u16() })
+}
+
+/// A RIFF/WAVE file: PCM, mono, 16 bit, at SAMPLE_RATE.
+priv fn wav(samples: Vec<f32>) -> Vec<u8> {
+    let data_len = samples.len() * 2
+    let b = std.bytes.Bytes.with_capacity(44 + data_len)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data_len).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(freescape.engine.SAMPLE_RATE)
+    b.push_u32_le(freescape.engine.SAMPLE_RATE * 2)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_len.to_u32())
+    for s in samples { wav_sample(mut b, s) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let out_dir = args[0].clone()
+    std.sys.Fs.make_dir_all(out_dir)?
+    for id in 1u8..14 {
+        let path = std.path.join(out_dir, "sound_${id}.wav")
+        std.sys.Fs.write(path, wav(freescape.engine.synthesize(id)))?
+    }
+    0
+}
+
+test "a WAV file has its header and one 16 bit sample per frame" {
+    let w = wav([0.0, 1.0, -1.0, 0.5])
+    assert w.len() == 44 + 8
+    assert w[0] == 82
+    assert w[8] == 87
+    assert w[36] == 100
+    assert w[40] == 8
+    assert w[44] == 0 && w[45] == 0
+    assert w[46] == 0xFF && w[47] == 0x7F
+    assert w[48] == 1 && w[49] == 0x80
+}

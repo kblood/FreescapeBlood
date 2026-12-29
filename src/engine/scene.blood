@@ -1,10 +1,219 @@
 namespace freescape.engine
 
+// Port of build_area_meshes in crates/freescape-engine/src/main.rs (R 1202-1495): the colours of
+// an area, its triangles with the flat walls nudged and the outdoor ground, and the vertices the
+// host draws.
+
+/// Dithered pairs by file colour: the header's four colours (under fire, usual, paper, ink)
+/// each take the pair byte of their extra colour, keyed by the low nibble.
+priv fn pairs_of(h: freescape.data.AreaHeader) -> [u8; 16] {
+    let pairs: [u8; 16] = [0; 16]
+    pairs[(h.under_fire_bg & 0x0F).to_u64()] = h.extra_colors[1]
+    pairs[(h.usual_bg & 0x0F).to_u64()] = h.extra_colors[0]
+    pairs[(h.paper & 0x0F).to_u64()] = h.extra_colors[2]
+    pairs[(h.ink & 0x0F).to_u64()] = h.extra_colors[3]
+    pairs
+}
+
 /// The colours of an area: dithered pairs and remaps.
-pub fn Play.paint(p: Play, g: Game) -> Paint { Paint { color_map: g.castle.color_map.clone() } }
+pub fn Play.paint(p: Play, g: Game) -> Paint {
+    let pairs: [u8; 16] = if g.castle.area(p.level.area_id) is .Some(h) { pairs_of(h) } else { [0; 16] }
+    Paint { color_map: g.castle.color_map.clone(), pairs: pairs, remaps: p.remaps[p.level.area_id.to_u64()].clone() }
+}
 
 /// All triangles of the area as it is now, with the ground outdoors.
-pub fn Play.triangles(p: Play, g: Game) -> Vec<Tri> { p.level.triangles(p.world, p.paint(g)) }
+pub fn Play.triangles(p: Play, g: Game) -> Vec<Tri> {
+    let paint = p.paint(g)
+    let scale = p.level.scale
+    let shifts = p.shifts()
+    // The middle of every object, mirrored in z as the triangles are: the flat walls move away from it.
+    let lo: [f32; 3] = [std.f32.MAX; 3]
+    let hi: [f32; 3] = [std.f32.MIN; 3]
+    for o in p.level.scenery {
+        for a in 0u64..3 {
+            let low = metres(o.pos[a], scale)
+            let size = metres(o.size[a], scale)
+            if a == 2 { low = -(low + size) }
+            lo[a] = lo[a].min(low)
+            hi[a] = hi[a].max(low + size)
+        }
+    }
+    let centre: [f32; 3] = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+    let out: Vec<Tri> = []
+    for o in p.level.scenery {
+        // Shared scenery has no state of its own here; the file's flags decide.
+        let shown = if p.world.object(p.level.area_id, o.id) is .Some(s) { !(s.invisible || s.destroyed) } else { (o.flags & 0xA0) == 0 }
+        if !shown { continue }
+        let first = out.len()
+        add_object(mut out, o, scale, paint, shift_of(shifts, o.id))
+        // Walls that are flat in one axis would fight the wall they sit on: they move 2 cm out.
+        if thin_axis(o.size) is .Some(ax) { nudge(mut out, first, ax, nudge_dir(o.pos[ax], ax, scale, centre[ax])) }
+    }
+    if is_outdoor(p.level.area_id) {
+        if g.castle.area(p.level.area_id) is .Some(h) {
+            let (colour, colour2) = ground_colours(g.castle.color_map, h)
+            // The ground lies just below the lowest flat face, so flat plates at that level stay visible.
+            let low: f32 = 0.0
+            let any = false
+            for t in out {
+                if t.colour2 != 0 { continue }
+                for v in t.v {
+                    if !any || v[1] < low { low = v[1] }
+                    any = true
+                }
+            }
+            let y = if any { low - 0.01 } else { -0.49 }
+            for t in ground_tris(y, colour, colour2) { out.push(t) }
+        }
+    }
+    out
+}
 
-/// The colour behind everything.
+/// The flat-wall nudge applies to the triangles of one object, from `first` on.
+priv fn nudge(mut out: Vec<Tri>, first: u64, ax: u64, dir: f32) {
+    for i in first..out.len() {
+        let t = out[i]
+        for k in 0u64..3 { t.v[k][ax] += 0.02 * dir }
+        out[i] = t
+    }
+}
+
+/// The axis a flat object is thin in, unless that is y (floors and ceilings are not moved).
+priv fn thin_axis(size: [u8; 3]) -> Option<u64> {
+    for a in 0u64..3 {
+        if size[a] == 0 { return if a != 1 { .Some(a) } else { .None } }
+    }
+    .None
+}
+
+/// Which way a flat wall moves along its thin axis: away from the middle of the area. `pos` is
+/// the raw position in the file; z is mirrored like the triangles.
+priv fn nudge_dir(pos: u8, ax: u64, scale: u8, centre: f32) -> f32 {
+    let w = metres(pos, scale)
+    if ax == 2 { w = -w }
+    if w >= centre { 1.0 } else { -1.0 }
+}
+
+/// The ground of an outdoor area: its colour, and the colour it dithers with (0 = one colour;
+/// 16 is added to a real one, so that black counts too).
+/// The ground's colour comes from the header's ground nibble, through the pair table.
+priv fn ground_colours(color_map: Vec<[u8; 4]>, h: freescape.data.AreaHeader) -> (u8, u8) {
+    let gnib = (h.flags >> 4) & 0x0F
+    let pair: u8 = if gnib == h.ink {
+        h.extra_colors[3]
+    } else if gnib == h.paper {
+        h.extra_colors[2]
+    } else if gnib == h.usual_bg {
+        h.extra_colors[0]
+    } else if gnib == h.under_fire_bg {
+        h.extra_colors[1]
+    } else {
+        0
+    }
+    if pair > 0 {
+        (freescape.data.map_ega_color(color_map, pair & 0x0F) % 16, 16 + freescape.data.map_ega_color(color_map, pair >> 4) % 16)
+    } else {
+        (freescape.data.map_ega_color(color_map, gnib) % 16, 0)
+    }
+}
+
+/// Two triangles of 2048 m square at height y. Their front looks up, like the faces of closed objects.
+priv fn ground_tris(y: f32, colour: u8, colour2: u8) -> Vec<Tri> {
+    let h: f32 = 1024.0
+    let out: Vec<Tri> = []
+    out.push(Tri { v: [[-h, y, -h], [h, y, h], [-h, y, h]], colour: colour, colour2: colour2 })
+    out.push(Tri { v: [[-h, y, -h], [h, y, -h], [h, y, h]], colour: colour, colour2: colour2 })
+    out
+}
+
+/// The host's vertices. A dithered triangle (colour2 not 0) carries its second colour through
+/// the 565 quirk; the others carry their one colour twice.
+pub fn vertices(tris: Vec<Tri>) -> Vec<freescape.host.Vertex> {
+    let out: Vec<freescape.host.Vertex> = Vec.with_capacity(tris.len() * 3)
+    for t in tris {
+        let c1 = packed(EGA_RGB[(t.colour & 0x0F).to_u64()])
+        let c2 = if t.colour2 == 0 { c1 } else { packed(stipple_quirk_565(EGA_RGB[(t.colour2 & 0x0F).to_u64()])) }
+        for v in t.v {
+            out.push(freescape.host.Vertex { x: v[0], y: v[1], z: v[2], colour: c1, colour2: c2 })
+        }
+    }
+    out
+}
+
+/// 0xAABBGGRR with alpha 255; each channel is rounded to the nearest byte.
+pub fn packed(c: [f32; 3]) -> u32 {
+    let r = channel(c[0])
+    let g = channel(c[1])
+    let b = channel(c[2])
+    0xFF000000 | (b << 16) | (g << 8) | r
+}
+
+priv fn channel(x: f32) -> u32 { (x * 255.0 + 0.5).to_u32() }
+
+/// The backdrop: under fire, or the area's sky colour.
 pub fn Play.backdrop(p: Play) -> [f32; 3] { if p.under_fire { p.level.under_fire_bg } else { p.level.sky } }
+
+test "the ground is drawn only outdoors, in areas 1 and 2" {
+    assert is_outdoor(1)
+    assert is_outdoor(2)
+    assert !is_outdoor(0)
+    assert !is_outdoor(3)
+    assert !is_outdoor(20)
+    assert !is_outdoor(62)
+}
+
+test "the ground's front faces up" {
+    for t in ground_tris(-0.49, 2, 0) {
+        let u = [t.v[1][0] - t.v[0][0], t.v[1][1] - t.v[0][1], t.v[1][2] - t.v[0][2]]
+        let w = [t.v[2][0] - t.v[0][0], t.v[2][1] - t.v[0][1], t.v[2][2] - t.v[0][2]]
+        // The y part of u x w: negative means the front, the side the file's faces show, is up.
+        assert u[2] * w[0] - u[0] * w[2] < 0.0
+    }
+}
+
+test "a flat wall moves away from the middle of the area" {
+    assert nudge_dir(10, 0, 1, 5.0) == 1.0
+    assert nudge_dir(2, 0, 1, 5.0) == -1.0
+    // Z is mirrored: raw 10 is at z = -10, which is further from the middle than -5 is.
+    assert nudge_dir(10, 2, 1, -5.0) == -1.0
+    assert nudge_dir(2, 2, 1, -5.0) == 1.0
+}
+
+test "a flat floor is not moved" {
+    assert thin_axis([3, 0, 3]).is_none()
+    assert thin_axis([0, 3, 3]).is_some()
+    assert thin_axis([3, 3, 3]).is_none()
+}
+
+test "the header colours become dithered pairs" {
+    let h = freescape.data.AreaHeader { offset: 0, flags: 0, object_count: 0, area_id: 1, c_ptr: 0, scale: 1, usual_bg: 2, under_fire_bg: 1, paper: 3, ink: 4, name_index: 0, extra_colors: [0x11, 0x22, 0x33, 0x6F] }
+    let pairs = pairs_of(h)
+    assert pairs[4] == 0x6F
+    assert pairs[2] == 0x11
+    assert pairs[1] == 0x22
+    assert pairs[3] == 0x33
+    assert pairs[0] == 0
+}
+
+test "the ground takes its pair from the ground nibble" {
+    let h = freescape.data.AreaHeader { offset: 0, flags: 0x60, object_count: 0, area_id: 2, c_ptr: 0, scale: 1, usual_bg: 1, under_fire_bg: 2, paper: 3, ink: 6, name_index: 0, extra_colors: [0, 0, 0, 0x6F] }
+    // With no colour map the indices stand for themselves: 0x6F gives 15 and 6.
+    assert ground_colours([], h) == (15, 22)
+    let plain = freescape.data.AreaHeader { offset: 0, flags: 0x90, object_count: 0, area_id: 1, c_ptr: 0, scale: 1, usual_bg: 1, under_fire_bg: 2, paper: 3, ink: 4, name_index: 0, extra_colors: [0, 0, 0, 0] }
+    assert ground_colours([], plain) == (9, 0)
+}
+
+test "a colour packs as 0xAABBGGRR with alpha 255" {
+    assert packed([1.0, 0.0, 0.0]) == 0xFF0000FF
+    assert packed([0.0, 0.0, 1.0]) == 0xFFFF0000
+    assert packed([0.0, 1.0, 0.0]) == 0xFF00FF00
+    assert packed([0.5, 0.0, 0.0]) == 0xFF000080
+}
+
+test "a flat triangle carries its colour twice" {
+    let t = Tri { v: [[0.0; 3]; 3], colour: 15, colour2: 0 }
+    let vs = vertices([t])
+    assert vs.len() == 3
+    assert vs[0].colour == 0xFFFFFFFF
+    assert vs[0].colour2 == 0xFFFFFFFF
+}

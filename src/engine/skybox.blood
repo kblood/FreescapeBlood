@@ -1,0 +1,56 @@
+namespace freescape.engine
+
+// The mountain panorama behind the outdoor areas (1 and 2). Port of spawn_skybox and
+// skybox_outdoor_gate in crates/freescape-engine/src/main.rs (R 1723-1835).
+//
+// Layout for the host's fs_sky:
+// - The file's picture is 1008 x 18 pixels. Each of the four walls shows only its first 403
+//   columns (ScummVM's u window), stretched over the wall. The RGBA is that window, 403 x 18.
+// - Each wall is 1800 units wide and sits 900 from the eye (a quarter turn). Column 0 is at the
+//   negative end of every wall: x = -900 on the walls at z = -900 and z = 900, z = -900 on the
+//   walls at x = -900 and x = 900.
+// - Vertically the band is 90 units tall, from height 0 at the bottom to 90 at the top, in 18
+//   rows of 5 units. Row 0 is the top row.
+// - Index 0 is transparent: the sky colour behind shows through.
+
+/// Columns of the picture that each wall shows.
+pub const SKY_COLUMNS: u64 = 403
+/// Rows of the picture.
+pub const SKY_ROWS: u64 = 18
+/// Columns of the picture in the file.
+const SKY_PICTURE_WIDTH: u64 = 1008
+
+/// True where the sky is drawn: the two outdoor areas.
+pub fn is_outdoor(area_id: u8) -> bool { area_id == 1 || area_id == 2 }
+
+/// Whether the host shows the sky for this area: the outdoor gate of the original.
+pub fn Play.has_sky(p: Play) -> bool { is_outdoor(p.level.area_id) }
+
+/// The sky as RGBA, 403 x 18 (see the layout above), from the unpacked CME.EXE.
+pub fn sky_rgba(image: [u8]) -> Option<Vec<u8>> {
+    let idx = freescape.data.decode_planar_rows(image, freescape.data.BACKGROUND_OFFSET, SKY_ROWS, 504)?
+    let out: Vec<u8> = Vec.with_capacity(SKY_COLUMNS * SKY_ROWS * 4)
+    for row in 0u64..SKY_ROWS {
+        for x in 0u64..SKY_COLUMNS {
+            let c = idx[row * SKY_PICTURE_WIDTH + x] & 0x0F
+            let rgb = freescape.data.EGA_PALETTE[c.to_u64()]
+            out.push(((rgb >> 16) & 0xFF).to_u8())
+            out.push(((rgb >> 8) & 0xFF).to_u8())
+            out.push((rgb & 0xFF).to_u8())
+            out.push(if c == 0 { 0 } else { 255 })
+        }
+    }
+    .Some(out)
+}
+
+test "the sky is one window of 403 columns and 18 rows" {
+    let image: Vec<u8> = Vec.filled<u8>(0x1C700 + 18 * 504, 0)
+    let rgba = sky_rgba(image) ?? []
+    assert rgba.len() == 403 * 18 * 4
+}
+
+test "a blank sky pixel is transparent" {
+    let image: Vec<u8> = Vec.filled<u8>(0x1C700 + 18 * 504, 0)
+    let rgba = sky_rgba(image) ?? []
+    assert rgba[3] == 0
+}

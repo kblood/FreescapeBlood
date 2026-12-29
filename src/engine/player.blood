@@ -1,18 +1,704 @@
 namespace freescape.engine
 
+// Port of player_control and the arrival rules in crates/freescape-engine/src/main.rs: the eye
+// looks, shoots and uses, walks into the boxes of the level, stands on the slabs, fires the
+// programs of what it touches, and goes to the GOTOs the programs ask for.
+
+const PLAYER_SPEED: f32 = 14.0
+/// Crawling walks at half speed.
+const PLAYER_CRAWL_SPEED: f32 = 0.5
+/// The box that walks are tested with, standing and crawling.
+const PLAYER_STAND_BOX: f32 = 2.5
+const PLAYER_CRAWL_BOX: f32 = 1.25
+/// The whole height of the player: crawling up needs this room; the crush and touch tests use it.
+const PLAYER_FULL_HEIGHT: f32 = 5.0
+const PLAYER_SENS: f32 = 0.0022
+const PLAYER_SHOT_RANGE: f32 = 256.0
+/// Reach of F: 1250 of the 8192 units of a shot, which is 39.0625 m.
+const PLAYER_REACH: f32 = 39.0625
+const PLAYER_TRACER_LIFE: f32 = 0.22
+const PLAYER_FLASH_LIFE: f32 = 0.14
+const PLAYER_TIMEOUT: f32 = 10.0
+/// The eye drops by this when crawling starts and rises by it when standing up again.
+const PLAYER_CRAWL_DROP: f32 = 1.0
+/// Shown for 12 s when a game starts.
+pub const CONTROLS: str = "WASD: go · CLICK: capture mouse (look) · LMB: shoot · F: use · C: crawl · ESC: release · R: restart"
+priv const RADIANS: f32 = std.f32.PI / 180.0
+/// Rust's own rounding of 180 / pi, one bit from what the division gives.
+priv const DEGREES: f32 = 57.29578
+
+/// What a step reads of the area, with the group animation applied to the boxes that move.
+priv struct PlayerFrame {
+    colliders: Vec<Solid>
+    supports: Vec<Solid>
+    volumes: Vec<Solid>
+    targets: Vec<Target>
+    /// Objects that were destroyed when the step began.
+    destroyed: Vec<u8>
+    /// The volumes of the groups' children that were there when the step began.
+    crushers: Vec<Solid>
+}
+
+/// The outcome of walking: whether the player was asked to move, and the first box hit.
+@derive(Copy)
+priv struct PlayerWalk {
+    moved: bool
+    collided: Option<u8>
+}
+
+/// The top the player stands on, and the box it belongs to.
+@derive(Copy)
+priv struct PlayerSupport {
+    top: f32
+    id: Option<u8>
+}
+
 /// A new game at the start area's entrance.
 pub fn Play.new(g: Game) -> Option<Play> {
     let world = freescape.data.World.new(g.castle.start_area)
     g.start_states(mut world)
     let .Some(level) = g.level(g.castle.start_area) else { return .None }
-    .Some(Play { state: freescape.data.FclState.new(), world: world, level: level, remaps: Vec.filled<Vec<freescape.data.Remap>>(256, []) })
+    let p = Play { state: freescape.data.FclState.new(), world: world, level: level, remaps: Vec.filled<Vec<freescape.data.Remap>>(256, []) }
+    let entrance = g.castle.start_entrance
+    p.add_groups()
+    p.pos = g.arrive(p.level, entrance, [0.0; 3])
+    p.yaw = arrival_yaw(g, p.level, entrance, 0.0) * RADIANS
+    p.inside = player_seed_inside(p)
+    .Some(p)
 }
 
 /// One step of the whole game.
-pub fn Play.step(mut p: Play, g: Game, input: Input, dt: f32) {}
+pub fn Play.step(mut p: Play, g: Game, input: Input, dt: f32) {
+    player_count_down(mut p, dt)
+    p.tick_cinematic(g, dt)
+    p.castle_rules(g, dt)
+    if p.ending != Ending.Playing {
+        if input.restart {
+            let .Some(fresh) = Play.new(g) else { return }
+            p = fresh
+            p.say(CONTROLS, 12.0)
+        }
+    } else {
+        player_control(mut p, g, input, dt)
+    }
+    p.tick_groups(g, dt)
+    p.tick_sensors(dt)
+    p.tick_messages(dt)
+}
 
 /// Goes to another area at once.
-pub fn Play.enter(mut p: Play, g: Game, area: u8, entrance: u8) {}
+pub fn Play.enter(mut p: Play, g: Game, area: u8, entrance: u8) {
+    let .Some(l) = g.level(area) else { return }
+    p.level = l
+    p.world.current_area = area
+    p.add_groups()
+    p.pos = g.arrive(p.level, entrance, p.pos)
+    p.yaw = arrival_yaw(g, p.level, entrance, p.yaw * DEGREES) * RADIANS
+    p.inside = player_seed_inside(p)
+    // The entrance gives the standing eye.
+    if p.crawling { p.pos[1] -= PLAYER_CRAWL_DROP }
+    p.creature_started = false
+    p.changed = true
+}
 
 /// Where the picture is seen from: out of the walls, shaking when haunted.
-pub fn Play.camera(p: Play) -> Camera { Camera { pos: p.pos } }
+pub fn Play.camera(p: Play) -> Camera {
+    let area = p.world.current_area
+    let separation: f32 = if area == 1 || area == 2 { 3.0 / 32.0 } else { 1.5 / 32.0 }
+    let solids = player_moved_all(present(p.level.colliders, p.world, area), p.shifts())
+    let eye = separate_from_walls(solids, p.pos, separation)
+    if p.under_fire && p.ending == Ending.Playing {
+        eye[0] += player_jitter(p.clock, 1.0) * 0.8
+        eye[2] += player_jitter(p.clock, 7.3) * 0.8
+    }
+    let fov: f32 = 2.0 * (((37.5 * RADIANS).tan()) / 1.6).atan() * DEGREES
+    Camera { pos: eye, yaw: p.yaw * DEGREES, pitch: p.pitch * DEGREES, fov: fov }
+}
+
+/// Counts down the tracers and the crosshair's flash, and the clock that drives the haunting.
+priv fn player_count_down(mut p: Play, dt: f32) {
+    p.clock += dt
+    let kept: Vec<Tracer> = []
+    for t in p.tracers {
+        let left = t.remaining - dt
+        if left > 0.0 { kept.push(Tracer { from: t.from, dir: t.dir, length: t.length, remaining: left }) }
+    }
+    p.tracers = kept
+    p.flash = (p.flash - dt).max(0.0)
+}
+
+/// Everything the player does in a step that is not game time: stance, look, shot, use, walk,
+/// and what the walk touches.
+priv fn player_control(mut p: Play, g: Game, input: Input, dt: f32) {
+    let f = player_frame(p)
+    if input.crawl { player_toggle_crawl(mut p, g, f) }
+    player_look(mut p, input)
+    if input.shoot { player_shoot(mut p, g, f) }
+    if input.reach { player_use(mut p, g, f) }
+
+    let stance = if p.crawling { PLAYER_CRAWL_BOX } else { PLAYER_STAND_BOX }
+    let eye = player_eye(p)
+    let walk = player_walk(mut p, f, input, dt, stance, eye)
+
+    // The feet do not change until the support is set, so every test below uses this height.
+    let feet = p.pos[1] - eye
+    let floor = p.level.floor_y
+    if player_block_at(f.colliders, floor, p.pos[0], p.pos[2], stance, feet).is_some() {
+        if player_eject_spot(f.colliders, floor, p.pos[0], p.pos[2], stance, feet) is .Some(s) {
+            p.pos[0] = s[0]
+            p.pos[2] = s[1]
+        }
+    }
+
+    let support = player_support(f.supports, floor, p.pos[0], p.pos[2], feet)
+    p.pos[1] = support.top + eye
+    player_stand_on(mut p, g, f, support.id)
+
+    let now_blocked = player_block_at(f.colliders, floor, p.pos[0], p.pos[2], stance, feet).is_some()
+    player_bump(mut p, g, walk.collided, now_blocked)
+    if walk.moved { p.run_conditions(g, freescape.data.Condition.Collided) }
+
+    player_walk_through(mut p, g, f)
+    player_timeout(mut p, g, dt)
+    let went = player_take_goto(mut p, g)
+    if !went { player_crush_check(mut p, g, f) }
+}
+
+/// Crouching and standing. Standing up is refused under a low roof and at shield 3 or less.
+priv fn player_toggle_crawl(mut p: Play, g: Game, f: PlayerFrame) {
+    if !p.crawling {
+        player_set_stance(mut p, true)
+        p.say(g.message(13), 2.0)
+        return
+    }
+    let standing = blocked_by(f.colliders, p.level.floor_y, p.pos[0], p.pos[2], PLAYER_FULL_HEIGHT, NO_STEP).is_none()
+    if !standing {
+        p.say(g.message(11), 2.5)
+    } else if p.state.shield <= 3 {
+        p.say(g.message(12), 2.5)
+    } else {
+        player_set_stance(mut p, false)
+        p.say(g.message(14), 2.0)
+    }
+}
+
+/// Changes stance and moves the eye with it, so that the feet stay where they are.
+priv fn player_set_stance(mut p: Play, crawl: bool) {
+    if crawl { p.pos[1] -= PLAYER_CRAWL_DROP } else { p.pos[1] += PLAYER_CRAWL_DROP }
+    p.crawling = crawl
+    p.state.vars[30] = if crawl { 1 } else { 0 }
+}
+
+priv fn player_look(mut p: Play, input: Input) {
+    p.yaw -= input.look[0] * PLAYER_SENS
+    p.pitch = (p.pitch - input.look[1] * PLAYER_SENS).clamp(-1.5, 1.5)
+}
+
+/// The direction the eye looks in, unit length.
+priv fn player_aim(yaw: f32, pitch: f32) -> [f32; 3] {
+    [-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()]
+}
+
+/// Where a tracer starts: a hand held near the eye, a little down and to the right.
+priv fn player_tracer_origin(pos: [f32; 3], yaw: f32, fwd: [f32; 3]) -> [f32; 3] {
+    let right: [f32; 3] = [yaw.cos(), 0.0, -yaw.sin()]
+    let down: [f32; 3] = [0.0, 0.125, 0.0]
+    let out: [f32; 3] = [0.0; 3]
+    for a in 0u64..3 {
+        out[a] = (pos[a] + fwd[a] * 0.1875 - down[a]) + right[a] * 0.125
+    }
+    out
+}
+
+priv fn player_shoot(mut p: Play, g: Game, f: PlayerFrame) {
+    let fwd = player_aim(p.yaw, p.pitch)
+    let hit = aim(f.targets, p.world, p.world.current_area, p.pos, fwd, PLAYER_SHOT_RANGE)
+    let hit_t = match hit {
+        .Some(h) => h.distance
+        .None => PLAYER_SHOT_RANGE
+    }
+    let hit_id: Option<u8> = match hit {
+        .Some(h) => .Some(h.id)
+        .None => .None
+    }
+    if hit_t > 0.0 {
+        p.tracers.push(Tracer { from: player_tracer_origin(p.pos, p.yaw, fwd), dir: fwd, length: hit_t, remaining: PLAYER_TRACER_LIFE })
+    }
+
+    // A SHOT program on the object itself suppresses the generic feedback.
+    let fcl_feedback = false
+    if hit_id is .Some(id) {
+        let prog = player_fcl(p.level.objects, id)
+        if player_has(prog, freescape.data.Condition.Shot) {
+            fcl_feedback = true
+            player_run(mut p, g, prog, freescape.data.Condition.Shot)
+        }
+    }
+    p.run_conditions(g, freescape.data.Condition.Shot)
+    match hit_id {
+        .None => p.say("Miss", 1.5)
+        .Some(id) => {
+            if !fcl_feedback { p.say("Hit object $id", 1.5) }
+        }
+    }
+    p.flash = PLAYER_FLASH_LIFE
+}
+
+/// F: the first thing within reach. Its ACTIVATED program runs, or the player is told why not.
+priv fn player_use(mut p: Play, g: Game, f: PlayerFrame) {
+    let hit = aim(f.targets, p.world, p.world.current_area, p.pos, player_aim(p.yaw, p.pitch), PLAYER_REACH)
+    match hit {
+        .None => p.say(g.message(7), 1.5)
+        .Some(h) => {
+            let executed = false
+            let prog = player_fcl(p.level.objects, h.id)
+            if player_has(prog, freescape.data.Condition.Activated) {
+                executed = player_run_ok(mut p, g, prog, freescape.data.Condition.Activated)
+            }
+            if !executed { p.say(g.message(8), 1.5) }
+        }
+    }
+}
+
+/// Walks as far as the input asks, in as many small steps as the distance needs, and reports
+/// the first box that stopped the player.
+priv fn player_walk(mut p: Play, f: PlayerFrame, input: Input, dt: f32, stance: f32, eye: f32) -> PlayerWalk {
+    let idle = PlayerWalk { moved: false, collided: .None }
+    let dir = player_walk_dir(p.yaw, input)
+    let len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]
+    if len2 <= 0.0 { return idle }
+
+    let r: f32 = 1.0 / len2.sqrt()
+    let speed: f32 = PLAYER_SPEED * (if p.crawling { PLAYER_CRAWL_SPEED } else { 1.0 })
+    let total: [f32; 3] = [0.0; 3]
+    for a in 0u64..3 { total[a] = dir[a] * r * speed * dt }
+    let distance = (total[0] * total[0] + total[1] * total[1] + total[2] * total[2]).sqrt()
+    let steps: u64 = (distance / 0.5).ceil().to_u64()
+    let n: u64 = if steps < 1 { 1 } else { steps }
+    let nf = n.to_f32()
+
+    let feet = p.pos[1] - eye
+    let floor = p.level.floor_y
+    let pos = p.pos
+    let collided: Option<u8> = .None
+    for _ in 0u64..n {
+        let sx = total[0] / nf
+        let sz = total[2] / nf
+        if player_block_at(f.colliders, floor, pos[0] + sx, pos[2], stance, feet) is .Some(id) {
+            collided = .Some(id)
+        } else {
+            pos[0] += sx
+        }
+        if player_block_at(f.colliders, floor, pos[0], pos[2] + sz, stance, feet) is .Some(id) {
+            if collided.is_none() { collided = .Some(id) }
+        } else {
+            pos[2] += sz
+        }
+    }
+    p.pos = pos
+    PlayerWalk { moved: true, collided: collided }
+}
+
+/// The input as a direction, before it is made unit length: W, S, A, D in that order.
+priv fn player_walk_dir(yaw: f32, input: Input) -> [f32; 3] {
+    let forward: [f32; 3] = [-yaw.sin(), 0.0, -yaw.cos()]
+    let right: [f32; 3] = [yaw.cos(), 0.0, -yaw.sin()]
+    let dir: [f32; 3] = [0.0; 3]
+    if input.forward { dir = player_add(dir, forward, 1.0) }
+    if input.back { dir = player_add(dir, forward, -1.0) }
+    if input.left { dir = player_add(dir, right, -1.0) }
+    if input.right { dir = player_add(dir, right, 1.0) }
+    dir
+}
+
+priv fn player_add(v: [f32; 3], d: [f32; 3], s: f32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for a in 0u64..3 { out[a] = v[a] + d[a] * s }
+    out
+}
+
+/// The eye's height above the feet: 2 metres standing, 1 crawling, less 0.5 over the scale.
+priv fn player_eye(p: Play) -> f32 {
+    let scale: f32 = if p.level.scale < 1 { 1.0 } else { p.level.scale.to_f32() }
+    let top: f32 = if p.crawling { 1.0 } else { 2.0 }
+    top - 0.5 / scale
+}
+
+/// A box is in the way when the player's body at x, z, from `feet`, overlaps it. Steps lower
+/// than STEP_UP do not count.
+priv fn player_block_at(solids: Vec<Solid>, floor: f32, x: f32, z: f32, height: f32, feet: f32) -> Option<u8> {
+    blocked_by(solids, floor, x, z, height, feet + STEP_UP)
+}
+
+/// A spot near x, z, a little out at a time, where the player does not overlap any box.
+priv fn player_eject_spot(solids: Vec<Solid>, floor: f32, x: f32, z: f32, height: f32, feet: f32) -> Option<[f32; 2]> {
+    let dists: [f32; 5] = [1.05, 2.1, 3.15, 4.2, 5.25]
+    let dirs: [[f32; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
+    for i in 0u64..5 {
+        let d = dists[i]
+        for k in 0u64..4 {
+            let nx = x + dirs[k][0] * d
+            let nz = z + dirs[k][1] * d
+            if player_block_at(solids, floor, nx, nz, height, feet).is_none() { return .Some([nx, nz]) }
+        }
+    }
+    .None
+}
+
+/// The highest top within a step of the feet that the player is over; the floor if none.
+priv fn player_support(supports: Vec<Solid>, floor: f32, x: f32, z: f32, feet: f32) -> PlayerSupport {
+    let top = floor
+    let id: Option<u8> = .None
+    for s in supports {
+        let t = s.hi[1]
+        if t <= feet + STEP_UP && t > top && t > floor {
+            if x >= s.lo[0] && x <= s.hi[0] && z >= s.lo[2] && z <= s.hi[2] {
+                top = t
+                id = .Some(s.id)
+            }
+        }
+    }
+    PlayerSupport { top: top, id: id }
+}
+
+/// Fires the COLLIDED programs of a box the player has just come to stand on.
+priv fn player_stand_on(mut p: Play, g: Game, f: PlayerFrame, now: Option<u8>) {
+    let entered: Option<u8> = match now {
+        .Some(id) => if player_is(p.standing_on, id) { .None } else { .Some(id) }
+        .None => .None
+    }
+    p.standing_on = now
+    if entered is .Some(id) {
+        if f.destroyed.contains(id) { return }
+        let prog = player_fcl(p.level.objects, id)
+        if player_has(prog, freescape.data.Condition.Collided) {
+            player_run(mut p, g, prog, freescape.data.Condition.Collided)
+        }
+    }
+}
+
+/// The box that stopped the walk runs its COLLIDED program once per bump.
+priv fn player_bump(mut p: Play, g: Game, hit: Option<u8>, now_blocked: bool) {
+    if hit is .Some(id) {
+        if !player_is(p.last_collided, id) {
+            player_run(mut p, g, player_fcl(p.level.objects, id), freescape.data.Condition.Collided)
+        }
+    }
+    p.last_collided = if now_blocked { hit } else { .None }
+}
+
+/// Touching a box without a wall (flat plates excepted) runs its COLLIDED program on entry.
+priv fn player_walk_through(mut p: Play, g: Game, f: PlayerFrame) {
+    let now = player_inside(f.volumes, f.colliders, p.pos[0], p.pos[2], p.level.floor_y)
+    let entered = player_entered(p.inside, now)
+    p.inside = now
+    for id in entered {
+        if f.destroyed.contains(id) { continue }
+        if player_flat(p.level.objects, id) { continue }
+        let prog = player_fcl(p.level.objects, id)
+        if player_has(prog, freescape.data.Condition.Collided) {
+            player_run(mut p, g, prog, freescape.data.Condition.Collided)
+        }
+    }
+}
+
+/// Every PLAYER_TIMEOUT seconds the TIMEOUT conditions run.
+priv fn player_timeout(mut p: Play, g: Game, dt: f32) {
+    p.timeout_part += dt
+    if p.timeout_part >= PLAYER_TIMEOUT {
+        p.timeout_part = 0.0
+        p.run_conditions(g, freescape.data.Condition.Timeout)
+    }
+}
+
+/// Takes the pending GOTO, if any, and goes there. True if there was one.
+priv fn player_take_goto(mut p: Play, g: Game) -> bool {
+    let pending = p.goto
+    p.goto = .None
+    if pending is .Some(place) {
+        p.enter(g, place.area, place.id)
+        return true
+    }
+    false
+}
+
+/// A group child overlapping the player crushes the player. The eye is not moved by this.
+priv fn player_crush_check(mut p: Play, g: Game, f: PlayerFrame) {
+    let x = p.pos[0]
+    let z = p.pos[2]
+    let floor = p.level.floor_y
+    let pmin: [f32; 3] = [x - PLAYER_RADIUS, floor, z - PLAYER_RADIUS]
+    let pmax: [f32; 3] = [x + PLAYER_RADIUS, floor + PLAYER_FULL_HEIGHT, z + PLAYER_RADIUS]
+    if player_crushed(f.crushers, pmin, pmax) {
+        p.ending = Ending.Lost
+        p.say(g.message(3), 5.0)
+    }
+}
+
+/// The step's snapshot of the area: present boxes, moved by the groups. Programs that run in
+/// the step do not change it.
+priv fn player_frame(p: Play) -> PlayerFrame {
+    let shifts = p.shifts()
+    let area = p.world.current_area
+    let volumes = player_moved_all(p.level.volumes, shifts)
+    let destroyed: Vec<u8> = []
+    let crushers: Vec<Solid> = []
+    for o in p.level.objects {
+        if p.world.object(area, o.id) is .Some(st) && st.destroyed { destroyed.push(o.id) }
+        if o.obj_type != 15 { continue }
+        for cid in o.child_ids {
+            if !is_present(p.world, area, cid) { continue }
+            for s in volumes { if s.id == cid { crushers.push(s); break } }
+        }
+    }
+    PlayerFrame {
+        colliders: player_moved_all(present(p.level.colliders, p.world, area), shifts),
+        supports: present(p.level.supports, p.world, area),
+        volumes: volumes,
+        targets: player_moved_targets(p.level.targets, shifts),
+        destroyed: destroyed,
+        crushers: crushers,
+    }
+}
+
+/// One box moved by the group animation's shift of its object. Nothing moved when there is none.
+priv fn player_moved(s: Solid, shifts: Vec<Shift>) -> Solid {
+    let d = shift_of(shifts, s.id)
+    let out = s
+    for a in 0u64..3 {
+        out.lo[a] += d[a]
+        out.hi[a] += d[a]
+    }
+    out
+}
+
+priv fn player_moved_all(solids: Vec<Solid>, shifts: Vec<Shift>) -> Vec<Solid> {
+    if shifts.is_empty() { return solids.clone() }
+    let out: Vec<Solid> = []
+    for s in solids { out.push(player_moved(s, shifts)) }
+    out
+}
+
+priv fn player_moved_targets(targets: Vec<Target>, shifts: Vec<Shift>) -> Vec<Target> {
+    if shifts.is_empty() { return targets.clone() }
+    let out: Vec<Target> = []
+    for t in targets {
+        let u = t
+        u.solid = player_moved(t.solid, shifts)
+        out.push(u)
+    }
+    out
+}
+
+/// The object's program on `id`, without a condition check; empty if it has none.
+priv fn player_fcl(objects: Vec<freescape.data.FObject>, id: u8) -> Vec<freescape.data.FclInstruction> {
+    let out: Vec<freescape.data.FclInstruction> = []
+    if freescape.data.find_object(objects, id) is .Some(i) {
+        out = freescape.data.parse_fcl(objects[i].fcl_bytes)
+    }
+    out
+}
+
+priv fn player_has(prog: Vec<freescape.data.FclInstruction>, when: freescape.data.Condition) -> bool {
+    for i in prog {
+        if i.condition == when { return true }
+    }
+    false
+}
+
+/// Runs a program on `trigger`; the GOTO it asks for becomes the pending one.
+priv fn player_run(mut p: Play, g: Game, prog: Vec<freescape.data.FclInstruction>, trigger: freescape.data.Condition) {
+    let _ = player_run_ok(mut p, g, prog, trigger)
+}
+
+/// As player_run; true if the area is to change.
+priv fn player_run_ok(mut p: Play, g: Game, prog: Vec<freescape.data.FclInstruction>, trigger: freescape.data.Condition) -> bool {
+    if prog.len() == 0 { return false }
+    if p.run(g, prog, trigger) {
+        p.take_goto()
+        return true
+    }
+    false
+}
+
+priv fn player_is(v: Option<u8>, id: u8) -> bool {
+    match v {
+        .Some(x) => x == id
+        .None => false
+    }
+}
+
+/// True for an object lying flat in y (a plate), which only fires when landed on.
+priv fn player_flat(objects: Vec<freescape.data.FObject>, id: u8) -> bool {
+    if freescape.data.find_object(objects, id) is .Some(i) { return objects[i].size[1] == 0 }
+    false
+}
+
+/// The boxes of the level the eye is inside, sorted by id. Boxes that block walking are left out.
+priv fn player_inside(volumes: Vec<Solid>, colliders: Vec<Solid>, x: f32, z: f32, feet: f32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head = feet + PLAYER_FULL_HEIGHT
+    for s in volumes {
+        if player_holds(colliders, s.id) { continue }
+        let xz_in = x >= s.lo[0] - 0.25 && x <= s.hi[0] + 0.25 && z >= s.lo[2] - 0.25 && z <= s.hi[2] + 0.25
+        if !xz_in { continue }
+        let y_in = if s.hi[1] - s.lo[1] < 0.01 { (feet - s.lo[1]).abs() < 0.5 } else { feet < s.hi[1] && head > s.lo[1] }
+        if y_in && !out.contains(s.id) { out.push(s.id) }
+    }
+    out.sort()
+    out
+}
+
+priv fn player_holds(solids: Vec<Solid>, id: u8) -> bool {
+    for s in solids {
+        if s.id == id { return true }
+    }
+    false
+}
+
+/// The ids in `now` that are not in `before`; both sorted, so the result is too.
+priv fn player_entered(before: Vec<u8>, now: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for id in now {
+        if !before.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// Whether the player's box, as the crush test sees it, overlaps one of the boxes.
+priv fn player_crushed(crushers: Vec<Solid>, pmin: [f32; 3], pmax: [f32; 3]) -> bool {
+    for s in crushers {
+        if pmin[0] < s.hi[0] && pmax[0] > s.lo[0] && pmin[1] < s.hi[1] && pmax[1] > s.lo[1] && pmin[2] < s.hi[2] && pmax[2] > s.lo[2] { return true }
+    }
+    false
+}
+
+/// Where the eye is at the start of an area: the player's feet from the eye, all colliders.
+priv fn player_seed_inside(p: Play) -> Vec<u8> {
+    player_inside(p.level.volumes, p.level.colliders, p.pos[0], p.pos[2], p.pos[1] - EYE_HEIGHT)
+}
+
+/// Shaking of a haunted area's picture: -0.5 to 0.5, changing with the time.
+priv fn player_jitter(t: f32, k: f32) -> f32 {
+    ((t * 61.0 + k).sin() * 43758.5453).fract() - 0.5
+}
+
+/// The entrance's raw size, searched in the level and then in the shared objects.
+priv fn player_entrance_size(l: Level, g: Game, id: u8) -> Option<[u8; 3]> {
+    for o in l.objects {
+        if o.obj_type == 0 && o.id == id { return .Some(o.size) }
+    }
+    if l.area_id == 255 { return .None }
+    for o in g.shared {
+        if o.obj_type == 0 && o.id == id { return .Some(o.size) }
+    }
+    .None
+}
+
+/// The facing, in degrees, after arriving at an entrance. Keeps `cur_deg` when the entrance has
+/// no direction or is missing.
+priv fn arrival_yaw(g: Game, l: Level, entrance: u8, cur_deg: f32) -> f32 {
+    if player_entrance_size(l, g, entrance) is .Some(size) {
+        if size[0] == 255 && size[1] == 255 && size[2] == 255 { return cur_deg }
+        return map_castle_yaw(5.0 * size[1].to_f32())
+    }
+    cur_deg
+}
+
+/// ScummVM's traverseEntrance heading to the engine's yaw, in degrees.
+priv fn map_castle_yaw(y: f32) -> f32 {
+    let sv: f32 = if y >= 0.0 && y < 90.0 {
+        90.0 - y
+    } else if y >= 90.0 && y <= 180.0 {
+        450.0 - y
+    } else if y > 180.0 && y <= 225.0 {
+        y
+    } else if y > 225.0 && y < 270.0 {
+        y - 90.0
+    } else {
+        450.0 - y
+    }
+    (sv - 90.0).rem_euclid(360.0)
+}
+
+test "walking forward at yaw 0 goes to minus z" {
+    let p = player_test_play([])
+    let f = PlayerFrame { colliders: [], supports: [], volumes: [], targets: [], destroyed: [], crushers: [] }
+    let w = player_walk(mut p, f, Input { forward: true }, 0.5, PLAYER_STAND_BOX, 1.5)
+    assert w.moved
+    assert w.collided.is_none()
+    assert p.pos[2] < -6.9
+    assert p.pos[0] == 0.0
+}
+
+test "a wall stops the player and a slide goes on" {
+    let wall = Solid { id: 3, lo: [5.0, 0.0, -10.0], hi: [6.0, 5.0, 10.0] }
+    let p = player_test_play([wall])
+    let f = PlayerFrame { colliders: [wall], supports: [], volumes: [], targets: [], destroyed: [], crushers: [] }
+    let w = player_walk(mut p, f, Input { forward: true, right: true }, 1.0, PLAYER_STAND_BOX, 1.5)
+    assert w.collided == .Some(3u8)
+    assert p.pos[0] < 4.1
+    assert p.pos[0] > 3.5
+    assert p.pos[2] < -9.0
+}
+
+test "a low slab lifts the player onto its top" {
+    let slab = Solid { id: 4, lo: [-10.0, 0.0, -10.0], hi: [10.0, 1.0, 10.0] }
+    let s = player_support([slab], 0.0, 0.0, 0.0, 0.0)
+    assert s.top == 1.0
+    assert s.id == .Some(4u8)
+    let off = player_support([slab], 0.0, 20.0, 0.0, 0.0)
+    assert off.top == 0.0
+}
+
+test "being embedded ejects the player to the nearest free spot" {
+    let box = Solid { id: 2, lo: [-1.0, 0.0, -1.0], hi: [1.0, 5.0, 1.0] }
+    let spot = player_eject_spot([box], 0.0, 0.0, 0.0, PLAYER_STAND_BOX, 0.0)
+    let .Some(at) = spot else { assert false; return }
+    assert at[0] == 2.1
+    assert at[1] == 0.0
+}
+
+test "crawling lowers the eye by one metre and standing raises it again" {
+    let p = player_test_play([])
+    p.pos = [0.0, 2.0, 0.0]
+    player_set_stance(mut p, true)
+    assert p.pos[1] == 1.0
+    assert p.crawling
+    player_set_stance(mut p, false)
+    assert p.pos[1] == 2.0
+    assert !p.crawling
+}
+
+test "map_castle_yaw turns a heading of 140 into 220" {
+    assert map_castle_yaw(140.0) == 220.0
+}
+
+test "entering a volume is noticed once" {
+    let volume = Solid { id: 9, lo: [0.0, 0.0, -2.0], hi: [2.0, 5.0, 0.0] }
+    let now = player_inside([volume], [], 1.0, -1.0, 0.0)
+    assert now.len() == 1
+    assert player_entered([], now).len() == 1
+    assert player_entered(now, now).len() == 0
+}
+
+/// A player in an area of its own, with the given colliders and nothing else.
+priv fn player_test_play(move colliders: Vec<Solid>) -> Play {
+    let level = Level {
+        area_id: 1
+        name: "test"
+        scale: 1
+        objects: []
+        scenery: []
+        colliders: colliders
+        supports: []
+        volumes: []
+        targets: []
+        conditions: []
+        floor_y: 0.0
+        sky: [0.0; 3]
+        usual_bg: [0.0; 3]
+        under_fire_bg: [0.0; 3]
+    }
+    Play { state: freescape.data.FclState.new(), world: freescape.data.World.new(1), level: level, remaps: [] }
+}

@@ -1,0 +1,230 @@
+namespace freescape.tools.audit
+
+// The spawn and floor checks of --smoke-spawn-audit and --smoke-floors: where the first session
+// may begin, and where the floor has holes. Places are where the eye would be put.
+
+/// Grid step of the floor check, in metres.
+const GRID: f32 = 1.5
+/// Head height above the feet, the box the player spans.
+const PLAYER_SPAN: f32 = 5.0
+
+/// Whether a COLLIDED program takes shield away: ADDVAR of a negative amount, or SUBVAR of a
+/// positive one.
+fn takes_shield(o: freescape.data.FObject) -> bool {
+    for i in freescape.data.parse_fcl(o.fcl_bytes) {
+        if i.condition != freescape.data.Condition.Collided || i.source != 29 || i.opcode >= 49 { continue }
+        let t = i.token()
+        if t == "ADDVAR" && i.destination < 0 { return true }
+        if t == "SUBVAR" && i.destination > 0 { return true }
+    }
+    false
+}
+
+priv fn has_solid(list: Vec<freescape.engine.Solid>, id: u8) -> bool {
+    for s in list {
+        if s.id == id { return true }
+    }
+    false
+}
+
+/// Ids of the lethal volumes the feet at (x, z, feet) are inside, in object order. The port of
+/// inside_volumes: the solids that block walking are left out, a zero-thickness object counts
+/// when the feet are close to its plane, a solid one when the player's span overlaps it.
+fn lethal_at(l: freescape.engine.Level, x: f32, z: f32, feet: f32) -> Vec<u8> {
+    let found: Vec<u8> = []
+    for s in l.volumes {
+        if has_solid(l.colliders, s.id) { continue }
+        let xz_in = x >= s.lo[0] - 0.25 && x <= s.hi[0] + 0.25 && z >= s.lo[2] - 0.25 && z <= s.hi[2] + 0.25
+        if !xz_in { continue }
+        let y_in = if s.hi[1] - s.lo[1] < 0.01 { (feet - s.lo[1]).abs() < 0.5 } else { feet < s.hi[1] && feet + PLAYER_SPAN > s.lo[1] }
+        if !y_in || holds_id(found, s.id) { continue }
+        if lethal_object(l.objects, s.id) { found.push(s.id) }
+    }
+    found
+}
+
+/// Whether the first object with this id takes shield away.
+priv fn lethal_object(objects: Vec<freescape.data.FObject>, id: u8) -> bool {
+    if freescape.data.find_object(objects, id) is .Some(i) { return takes_shield(objects[i]) }
+    false
+}
+
+/// Ids as text: [1, 2].
+priv fn ids_text(ids: Vec<u8>) -> str {
+    let text = "["
+    let first = true
+    for id in ids {
+        if !first { text.push(", ") }
+        text.push("$id")
+        first = false
+    }
+    text.push("]")
+    text
+}
+
+/// --smoke-spawn-audit. The first-session spawn must not be in a lethal volume (that is the
+/// verdict). The other entrances and the middle of every area are counted: the original data
+/// may put hazards near arrival points on purpose.
+fn check_spawn(mut r: Report, g: freescape.engine.Game) {
+    let entrances = 0u64
+    let centres = 0u64
+    let overlaps = 0u64
+    let start_at: [f32; 3] = [0.0, 0.0, 0.0]
+    let start_hazards: Vec<u8> = []
+    for a in g.castle.areas {
+        let .Some(l) = g.level(a.area_id) else { continue }
+        if a.area_id == g.castle.start_area {
+            start_at = g.arrive(l, g.castle.start_entrance, [0.0, 0.0, 0.0])
+            start_hazards = lethal_at(l, start_at[0], start_at[2], start_at[1] - freescape.engine.EYE_HEIGHT)
+        }
+        for o in l.objects {
+            if o.obj_type != 0 { continue }
+            entrances += 1
+            let p = g.arrive(l, o.id, [0.0, 0.0, 0.0])
+            if !lethal_at(l, p[0], p[2], p[1] - freescape.engine.EYE_HEIGHT).is_empty() { overlaps += 1 }
+        }
+        centres += 1
+        let c = l.middle()
+        if !lethal_at(l, c[0], c[2], c[1] - freescape.engine.EYE_HEIGHT).is_empty() { overlaps += 1 }
+    }
+    let start_ok = start_hazards.is_empty()
+    let verdict = if start_ok { "CLEAR" } else { "LETHAL" }
+    r.result("spawn-audit", "$entrances entrances + $centres centres checked, $overlaps overlap(s) of lethal volumes; first-session spawn $verdict", start_ok)
+    if !start_ok {
+        r.line("  first-session spawn at (${start_at[0]}, ${start_at[2]}) in lethal volume(s) ${ids_text(start_hazards)}")
+    }
+}
+
+/// The box a floor-level object stands on: a flat rectangle reaches 0.25 further in x and z.
+/// Otherwise the collider box.
+priv fn floor_box(o: freescape.data.FObject, scale: u8) -> Option<freescape.engine.Solid> {
+    if o.obj_type != 3 || o.size[1] != 0 { return freescape.engine.collider_of(o, scale) }
+    let lo: [f32; 3] = [freescape.engine.metres(o.pos[0], scale), freescape.engine.metres(o.pos[1], scale), freescape.engine.metres(o.pos[2], scale)]
+    let hi0 = lo[0] + freescape.engine.metres(o.size[0], scale) + 0.25
+    let hi2 = lo[2] + freescape.engine.metres(o.size[2], scale) + 0.25
+    .Some(freescape.engine.Solid { id: o.id, lo: [lo[0], lo[1], -hi2], hi: [hi0, lo[1], -lo[2]] })
+}
+
+/// Whether a box with its top at most `hi` covers the column at (x, z).
+priv fn supported(colliders: Vec<freescape.engine.Solid>, x: f32, z: f32, hi: f32) -> bool {
+    for s in colliders {
+        if x >= s.lo[0] && x <= s.hi[0] && z >= s.lo[2] && z <= s.hi[2] && s.hi[1] <= hi { return true }
+    }
+    false
+}
+
+/// --smoke-floors (informational). A pit is a column with no floor under it that is next to one
+/// that has. Indoor areas with more than 2 % pits are counted; areas 1 and 2 are outdoors.
+fn check_floors(mut r: Report, g: freescape.engine.Game) {
+    let worst_ids: Vec<u8> = []
+    let worst_frac: Vec<f32> = []
+    let indoor = 0u64
+    for a in g.castle.areas {
+        let .Some(l) = g.level(a.area_id) else { continue }
+        let colliders: Vec<freescape.engine.Solid> = []
+        for o in l.objects {
+            if (o.flags & 0x20) != 0 || (o.flags & 0x80) != 0 { continue }
+            if floor_box(o, a.scale) is .Some(s) { colliders.push(s) }
+        }
+        if colliders.is_empty() { continue }
+        // A floor slab's top can sit well above the lowest object; wall tops are much higher.
+        let hi = l.floor_y + 8.0
+        let xmin = std.f32.MAX
+        let xmax = std.f32.MIN
+        let zmin = std.f32.MAX
+        let zmax = std.f32.MIN
+        for s in colliders {
+            if s.hi[1] > hi { continue }
+            xmin = xmin.min(s.lo[0])
+            zmin = zmin.min(s.lo[2])
+            xmax = xmax.max(s.hi[0])
+            zmax = zmax.max(s.hi[2])
+        }
+        if xmin > xmax { continue }
+        let total = 0u64
+        let holes = 0u64
+        let x = xmin
+        while x <= xmax {
+            let z = zmin
+            while z <= zmax {
+                if supported(colliders, x, z, hi) {
+                    total += 1
+                } else if supported(colliders, x + GRID, z, hi) || supported(colliders, x - GRID, z, hi) || supported(colliders, x, z + GRID, hi) || supported(colliders, x, z - GRID, hi) {
+                    total += 1
+                    holes += 1
+                }
+                z = z + GRID
+            }
+            x = x + GRID
+        }
+        if total > 0 {
+            let frac = holes.to_f32() / total.to_f32()
+            if frac > 0.02 {
+                worst_ids.push(a.area_id)
+                worst_frac.push(frac)
+                if a.area_id != 1 && a.area_id != 2 { indoor += 1 }
+            }
+        }
+    }
+    let order = order_desc(worst_frac)
+    let worst = ""
+    for k in 0u64..order.len() {
+        if k == 12 { break }
+        let i = order[k]
+        if k > 0 { worst.push(", ") }
+        worst.push("a${worst_ids[i]} ${percent_text(worst_frac[i])}")
+    }
+    r.result("floors", "${g.castle.areas.len()} areas sampled, $indoor indoor areas lack floor geometry (>2% pits); worst $worst", true)
+}
+
+test "a flat floor plate reaches 0.25 further in x and z" {
+    let plate = freescape.data.FObject { obj_type: 3, id: 9, pos: [10, 0, 10], size: [4, 0, 4], colors: [1, 1] }
+    let .Some(s) = floor_box(plate, 1) else { assert false; return }
+    assert s.hi[0] == 14.25
+    assert s.lo[2] == -14.25
+    assert s.hi[2] == -10.0
+    assert s.hi[1] == 0.0
+}
+
+test "ids print as a list" {
+    let ids: Vec<u8> = [3, 7]
+    assert ids_text(ids) == "[3, 7]"
+}
+
+/// A fraction as a percentage with one decimal, the way the original prints it.
+priv fn percent_text(frac: f32) -> str {
+    let tenths = (frac * 1000.0).round().to_i64()
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+/// Indexes of the values from the largest down. Equal values keep their order.
+priv fn order_desc(values: Vec<f32>) -> Vec<u64> {
+    let used: Vec<bool> = Vec.filled<bool>(values.len(), false)
+    let out: Vec<u64> = []
+    while out.len() < values.len() {
+        let best: u64 = 0
+        let found = false
+        for i in 0..values.len() {
+            if used[i] { continue }
+            if !found || values[i] > values[best] {
+                best = i
+                found = true
+            }
+        }
+        used[best] = true
+        out.push(best)
+    }
+    out
+}
+
+test "a percentage keeps one decimal" {
+    assert percent_text(0.123) == "12.3%"
+    assert percent_text(0.0) == "0.0%"
+    assert percent_text(1.0) == "100.0%"
+}
+
+test "the largest value comes first and ties keep their order" {
+    let values: Vec<f32> = [0.1, 0.5, 0.5]
+    let want: Vec<u64> = [1, 2, 0]
+    assert order_desc(values) == want
+}

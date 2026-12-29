@@ -1,11 +1,13 @@
 //! The reference side of tools/parity.sh: writes the same text as src/tools/dump.blood,
-//! from the Rust crate freescape-data. Use: rust-dump DATA_DIR OUT_FILE
+//! from the Rust crate freescape-data. Use:
+//! rust-dump DATA_DIR OUT_FILE [ROUND]; with a ROUND, 0 or 1, it writes random play instead.
 
 use freescape_data as fd;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 mod engine;
+mod play;
 #[allow(dead_code, unused_mut)]
 #[path = "../../../../FreescapeBevy/crates/freescape-engine/src/geom.rs"]
 mod geom;
@@ -171,6 +173,16 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let read = |name: &str| std::fs::read(format!("{}/{name}", args[1])).expect(name);
     let o = &mut String::new();
+    if let Some(round) = args.get(3) {
+        let lang = fd::rolling_xor_decrypt(&read("CMLE"), 24);
+        let (strings, riddles) = (fd::read_lang_strings(&lang, 0x11, 400), fd::parse_castle_riddles(&lang));
+        let db = fd::rolling_xor_decrypt(&read("CMEDF"), 24);
+        let areas: Vec<u8> =
+            fd::parse_dos_db(&db).expect("CMEDF").areas.iter().map(|a| a.area_id).filter(|a| *a != 255).collect();
+        play::dump(o, &play::data(db, strings, riddles), &areas, round.parse().expect("ROUND"));
+        std::fs::write(&args[2], o).expect("write");
+        return;
+    }
 
     let exe = read("CME.EXE");
     let image = fd::unpack::unpack_exe(&exe);

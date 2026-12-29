@@ -1,11 +1,342 @@
 namespace freescape.app
 
-pub fn main() -> u8 needs { std.sys.Env } {
-    provide { std.sys.Host, freescape.host.Native } { run() }
+// The program: opens the window, turns keys into the game's input, steps the game and draws it.
+// Use: freescape [DATA_DIR] [OPTIONS]. DATA_DIR holds CMEDF, CMLE, CME.EXE and CME.DAT.
+
+const HELP: str = "freescape [DATA_DIR] [options]
+  DATA_DIR        folder with CMEDF, CMLE, CME.EXE and CME.DAT (else FREESCAPE_DATA, else data)
+  --area N[:E]    start in area N at entrance E
+  --size WxH      window size (1280x720)
+  --no-intro      go straight to the game
+  --mute          no sound
+For tests, with a fixed step of 1/60 s:
+  --frames N      stop after N frames
+  --hold K:A-B    hold key K (W A S D F C R, or X = shoot) from frame A to B
+  --look X:Y      mouse movement in every frame
+  --hidden        no window on the screen
+  --shot FILE     write the last frame as a BMP file
+"
+const TITLE_NAME: str = "Castle Master"
+/// Longer frames than this are played as this: a hanging window is not a leap through a wall.
+const LONGEST_STEP: f32 = 0.1
+const FIXED_STEP: f32 = 1.0 / 60.0
+const TRACER_HALF_WIDTH: f32 = 0.03
+const TRACER_COLOUR: u32 = 0xFFBBEEFF
+
+const KEY_ENTER: u8 = 13
+const KEY_ESCAPE: i32 = 27
+const KEY_SPACE: u8 = 32
+
+@derive(Copy)
+priv struct Hold {
+    key: u8
+    from: u64
+    to: u64
 }
 
-fn run() -> u8 needs { freescape.host.Native } {
-    if freescape.host.Native.open(1280, 720, "Castle Master", 3) == 0 { return 1 }
+priv struct Options {
+    dir: str = ""
+    area: Option<freescape.data.Place> = .None
+    width: i32 = 1280
+    height: i32 = 720
+    intro: bool = true
+    mute: bool = false
+    frames: u64 = 0
+    holds: Vec<Hold> = []
+    look: [f32; 2] = [0.0, 0.0]
+    hidden: bool = false
+    shot: str = ""
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// The two numbers on each side of the separator; the second is 0 if there is none.
+priv fn two(s: str, sep: str) -> [u64; 2] {
+    let parts = s.split(sep)
+    [number(parts[0]), if parts.len() > 1 { number(parts[1]) } else { 0 }]
+}
+
+/// `.None` if an option is unknown or lacks its value.
+priv fn parse_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--no-intro" => o.intro = false
+            "--mute" => o.mute = true
+            "--hidden" => o.hidden = true
+            _ => {
+                if !a.starts_with("--") {
+                    o.dir = a
+                    continue
+                }
+                if i >= args.len() { return .None }
+                let v = args[i].clone()
+                i += 1
+                match a {
+                    "--area" => {
+                        let n = two(v, ":")
+                        o.area = .Some(freescape.data.Place { area: n[0].to_u8(), id: n[1].to_u8() })
+                    }
+                    "--size" => {
+                        let n = two(v, "x")
+                        o.width = n[0].to_i32()
+                        o.height = n[1].to_i32()
+                    }
+                    "--frames" => o.frames = number(v)
+                    "--look" => {
+                        let parts = v.split(":")
+                        if parts.len() != 2 { return .None }
+                        o.look = [std.num.parse_f32(parts[0]) ?? 0.0, std.num.parse_f32(parts[1]) ?? 0.0]
+                    }
+                    "--hold" => {
+                        let parts = v.split(":")
+                        if parts.len() != 2 || parts[0].is_empty() { return .None }
+                        let n = two(parts[1], "-")
+                        o.holds.push(Hold { key: parts[0].byte(0), from: n[0], to: n[1] })
+                    }
+                    "--shot" => o.shot = v
+                    _ => return .None
+                }
+            }
+        }
+    }
+    .Some(o)
+}
+
+/// Whether the test's keys hold `key` in this frame, and whether it went down in it.
+priv fn held(o: Options, key: u8, frame: u64) -> bool {
+    for h in o.holds { if h.key == key && frame >= h.from && frame <= h.to { return true } }
+    false
+}
+
+priv fn pressed(o: Options, key: u8, frame: u64) -> bool {
+    held(o, key, frame) && (frame == 0 || !held(o, key, frame - 1))
+}
+
+/// The letters' own codes are Windows' key codes.
+priv fn down(o: Options, key: u8, frame: u64) -> bool needs { freescape.host.Native } {
+    freescape.host.Native.key_down(key.to_i32()) != 0 || held(o, key, frame)
+}
+
+/// The key went down in this frame.
+priv fn struck(o: Options, key: u8, frame: u64) -> bool needs { freescape.host.Native } {
+    freescape.host.Native.key_pressed(key.to_i32()) != 0 || pressed(o, key, frame)
+}
+
+priv fn read_input(o: Options, frame: u64) -> freescape.engine.Input needs { freescape.host.Native } {
+    let captured = freescape.host.Native.mouse_captured() != 0
+    let click = freescape.host.Native.mouse_pressed(0) != 0
+    // The click that captures the mouse is not a shot.
+    if click && !captured { freescape.host.Native.mouse_capture(1) }
+    if captured && freescape.host.Native.key_pressed(KEY_ESCAPE) != 0 { freescape.host.Native.mouse_capture(0) }
+    let look = o.look
+    if captured {
+        look[0] += freescape.host.Native.mouse_dx().to_f32()
+        look[1] += freescape.host.Native.mouse_dy().to_f32()
+    }
+    freescape.engine.Input {
+        forward: down(o, 'W', frame),
+        back: down(o, 'S', frame),
+        left: down(o, 'A', frame),
+        right: down(o, 'D', frame),
+        look: look,
+        shoot: (click && captured) || pressed(o, 'X', frame),
+        reach: struck(o, 'F', frame),
+        crawl: struck(o, 'C', frame),
+        restart: struck(o, 'R', frame) || struck(o, KEY_ENTER, frame) || struck(o, KEY_SPACE, frame),
+    }
+}
+
+priv fn any_key() -> bool needs { freescape.host.Native } {
+    if freescape.host.Native.mouse_pressed(0) != 0 { return true }
+    for vk in 8i32..223 { if freescape.host.Native.key_pressed(vk) != 0 { return true } }
+    false
+}
+
+/// The streak of a shot: a thin box from the hand to where the shot ended.
+priv fn streak(mut out: Vec<freescape.host.Vertex>, t: freescape.engine.Tracer) {
+    // Two directions across the shot. It is never straight up: the pitch ends at 1.5.
+    let flat = (t.dir[0] * t.dir[0] + t.dir[2] * t.dir[2]).sqrt().max(0.0001)
+    let a: [f32; 3] = [t.dir[2] / flat, 0.0, -t.dir[0] / flat]
+    let b: [f32; 3] = [t.dir[1] * a[2], t.dir[2] * a[0] - t.dir[0] * a[2], -t.dir[1] * a[0]]
+    let corners: Vec<[f32; 3]> = []
+    for n in 0u64..8 {
+        let u = if n % 2 == 0 { -TRACER_HALF_WIDTH } else { TRACER_HALF_WIDTH }
+        let v = if n / 2 % 2 == 0 { -TRACER_HALF_WIDTH } else { TRACER_HALF_WIDTH }
+        let along = if n < 4 { 0.0 } else { t.length }
+        let c: [f32; 3] = [0.0; 3]
+        for k in 0u64..3 { c[k] = t.from[k] + t.dir[k] * along + a[k] * u + b[k] * v }
+        corners.push(c)
+    }
+    for i in [0u64, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 3, 7, 1, 7, 5, 0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6] {
+        let c = corners[i]
+        out.push(freescape.host.Vertex { x: c[0], y: c[1], z: c[2], colour: TRACER_COLOUR, colour2: TRACER_COLOUR })
+    }
+}
+
+priv fn draw_items(items: Vec<Item>) needs { freescape.host.Native } {
+    for i in items {
+        match i {
+            .Rect { x, y, w, h, colour } => freescape.host.Native.rect(x, y, w, h, colour)
+            .Border => freescape.host.Native.border()
+            .Text { x, y, size, colour, centred, text } => {
+                let left = if centred { x - freescape.host.Native.text_width(text, size) * 0.5 } else { x }
+                freescape.host.Native.text(left, y, size, colour, text)
+            }
+        }
+    }
+}
+
+priv fn draw(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, intro: Option<f32>) needs { freescape.host.Native } {
+    let m = p.camera().matrix(320.0 / 200.0)
+    let matrix: Vec<f32> = Vec.with_capacity(16)
+    for row in m.m { for v in row { matrix.push(v) } }
+    freescape.host.Native.begin(matrix, freescape.engine.packed(p.backdrop()))
+    let streaks: Vec<freescape.host.Vertex> = []
+    for t in p.tracers { streak(mut streaks, t) }
+    if !streaks.is_empty() { freescape.host.Native.extra(streaks) }
+    draw_items(hud(p, g, font, freescape.host.Native.width().to_f32(), freescape.host.Native.height().to_f32(), intro))
+}
+
+/// Plays what the step asked for. `bank` keeps each sound once it has been made.
+priv fn play_sounds(mut p: freescape.engine.Play, mut bank: Vec<Vec<f32>>) needs { freescape.host.Native } {
+    if p.hush { freescape.host.Native.audio_stop() }
+    for s in p.sounds {
+        let n = s.to_u64()
+        if bank[n].is_empty() { bank[n] = freescape.engine.synthesize(s) }
+        freescape.host.Native.audio_play(bank[n])
+    }
+    p.hush = false
+    p.sounds.clear()
+}
+
+priv fn play(o: Options, g: freescape.engine.Game, art: Art) -> u8 needs { freescape.host.Native } {
+    let .Some(p) = freescape.engine.Play.new(g) else { return 1 }
+    if o.area is .Some(place) { p.enter(g, place.area, place.id) }
+    let flags = if o.hidden { 3 } else if o.frames > 0 { 2 } else { 0 }
+    if freescape.host.Native.open(o.width, o.height, TITLE_NAME, flags) == 0 { return 1 }
+    if !art.border.is_empty() { freescape.host.Native.border_art(art.border, 320, 200) }
+    if !o.mute && !o.hidden { freescape.host.Native.audio_open() }
+
+    let bank: Vec<Vec<f32>> = Vec.filled<Vec<f32>>(256, [])
+    let intro: Option<f32> = if o.intro { .Some(0.0) } else { .None }
+    let sky_shown = false
+    let frame: u64 = 0
+    let last = freescape.host.Native.time_us()
+    while freescape.host.Native.pump() != 0 {
+        let now = freescape.host.Native.time_us()
+        let dt = if o.frames > 0 { FIXED_STEP } else { ((now - last).to_f32() / 1000000.0).min(LONGEST_STEP) }
+        last = now
+        if intro is .Some(seconds) {
+            intro = .Some(seconds + dt)
+            if seconds >= INTRO_READY && any_key() {
+                intro = .None
+                p.say("Welcome to Castle Master · ${freescape.engine.CONTROLS}", 12.0)
+            }
+        } else {
+            p.step(g, read_input(o, frame), dt)
+            play_sounds(mut p, mut bank)
+        }
+        if p.changed {
+            freescape.host.Native.scene(freescape.engine.vertices(p.triangles(g)))
+            p.changed = false
+        }
+        if p.has_sky() != sky_shown {
+            sky_shown = p.has_sky()
+            if sky_shown && !art.sky.is_empty() {
+                freescape.host.Native.sky(art.sky, freescape.engine.SKY_COLUMNS.to_i32(), freescape.engine.SKY_ROWS.to_i32())
+            } else {
+                freescape.host.Native.sky([], 0, 0)
+            }
+        }
+        draw(p, g, art.font, intro)
+        frame += 1
+        let done = o.frames > 0 && frame >= o.frames
+        if done && !o.shot.is_empty() { freescape.host.Native.screenshot(o.shot) }
+        freescape.host.Native.end()
+        if done { break }
+    }
+    freescape.host.Native.audio_close()
     freescape.host.Native.close()
     0
+}
+
+/// Pictures from CME.EXE and CME.DAT. The game plays without them.
+priv struct Art {
+    sky: Vec<u8> = []
+    font: Vec<Vec<u8>> = []
+    border: Vec<u8> = []
+}
+
+/// An unreadable file is reported and counts as empty.
+priv fn read_art(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.read(path) catch { e => {
+        std.sys.Stdio.eprintln("$path: $e")
+        []
+    } }
+}
+
+priv fn open_art(dir: str) -> Art needs { std.sys.Fs, std.sys.Stdio } {
+    let art = Art {}
+    let exe = read_art("$dir/CME.EXE")
+    if freescape.data.unpack_exe(exe) is .Some(image) {
+        if freescape.engine.sky_rgba(image) is .Some(sky) { art.sky = sky }
+        if freescape.data.font_glyphs(image) is .Some(font) { art.font = font }
+    }
+    let dat = read_art("$dir/CME.DAT")
+    if freescape.data.border_rgba(dat) is .Some(border) { art.border = border }
+    art
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(o) = parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    let dir = if !o.dir.is_empty() { o.dir.clone() } else { std.os.env("FREESCAPE_DATA") ?? "data" }
+    let game = open_game(dir) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Cannot read $path")
+            .None
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("CMLE is damaged at byte $at")
+            .None
+        }
+    }
+    let .Some(g) = game else {
+        std.sys.Stdio.eprintln("No Castle Master in $dir: CMEDF and CMLE are needed.\n$HELP")
+        return 1
+    }
+    let art = open_art(dir)
+    provide { std.sys.Host, freescape.host.Native } { play(o, g, art) }
+}
+
+test "options are read in any order" {
+    let .Some(o) = parse_options(["--area", "2:54", "dir", "--hold", "W:3-9", "--size", "640x400", "--hidden"]) else { assert false; return }
+    assert o.dir == "dir"
+    assert o.area is .Some(p) && p.area == 2 && p.id == 54
+    assert o.width == 640 && o.height == 400
+    assert o.hidden
+    assert !held(o, 'W', 2) && held(o, 'W', 3) && held(o, 'W', 9) && !held(o, 'W', 10)
+    assert pressed(o, 'W', 3) && !pressed(o, 'W', 4)
+}
+
+test "an unknown option and a missing value are refused" {
+    assert parse_options(["--fly", "1"]).is_none()
+    assert parse_options(["--area"]).is_none()
+}
+
+test "a streak is a box round the line of the shot" {
+    let out: Vec<freescape.host.Vertex> = []
+    streak(mut out, freescape.engine.Tracer { from: [1.0, 2.0, 3.0], dir: [0.0, 0.0, -1.0], length: 10.0, remaining: 0.1 })
+    assert out.len() == 36
+    for v in out {
+        assert (v.x - 1.0).abs() < 0.0301 && (v.x - 1.0).abs() > 0.0299
+        assert (v.y - 2.0).abs() < 0.0301 && (v.y - 2.0).abs() > 0.0299
+        assert v.z == 3.0 || v.z == -7.0
+    }
 }

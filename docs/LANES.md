@@ -1,5 +1,8 @@
 # Porting in lanes
 
+The port was made by nine lanes in parallel on 2026-12-29; they are done. This file stays for the mapping
+between the two code bases and the deliberate differences. The briefs are in `docs/lanes/`.
+
 Reference: `R` = `C:/Modding/CastleMaster/FreescapeBevy/crates/freescape-engine/src/main.rs` (READ ONLY;
 never write in FreescapeBevy).
 Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBevy/tests/data`
@@ -17,7 +20,7 @@ Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBev
   found another bug in the original? Port it as it is and report it.
 - Leave out debug code: println, FREESCAPE_* variables, DIAG, bot, spots, F5/F9.
 - Blood is NOT Rust, and you do not know it from training. FIRST read, in
-  `C:/Users/Caldor/AppData/Local/Programs/Blood/share/blood/skill/`: `SKILL.md` and `references/traps.md`; grep
+  `$LOCALAPPDATA/Programs/Blood/share/blood/skill/`: `SKILL.md` and `references/traps.md`; grep
   `std.sig` for library functions and `references/errors.md` for error codes. Then read `src/engine/solid.blood`,
   `src/engine/level.blood` and `src/data/fcl_vm.blood` as models of style.
 - Every run (Git Bash, in the repo): `tools/lane.sh LANE check`, `... test`, `... lint`, `... build --release ENTRY
@@ -34,7 +37,7 @@ Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBev
 - No `as`: `x.to_u64()`, `.to_f32()`; float to integer truncates and saturates. Overflow traps; `wrapping_mul`.
 - No tuple assignment `(a, b) = ..` (`let (a, b) = ..` is fine). No range patterns in `match`: `t if t >= 4 => ..`.
 - `if x is .Some(v) {..}`, `let .Some(v) = x else { return }`; the right side of `??` is a plain value.
-- `priv` = this file only. Without `priv`/`pub`: this namespace.
+- `priv` = this file only, yet two files of a namespace cannot have a `priv` of the same name. Without `priv`/`pub`: this namespace.
 - Copy an owned field out of a parameter with `.clone()`. While `p` is changed you cannot hold a view into `p`:
   clone the small piece you need first, or index again.
 - `for a in 0u64..3`; `for x in list { .. break v } else { v }` is an expression. `"$name ${a.b}"`.
@@ -63,3 +66,4 @@ Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBev
 3. A restart is a new `Play`: groups and colour remaps start over too, and all areas are known.
 4. After a GOTO the crush check is skipped in that step (the original tests the old area's boxes at the new place).
 5. Cube faces are wound the same way all round.
+6. The mountain picture comes from CME.EXE itself; the original reads a copy, BG_RAW.bin.

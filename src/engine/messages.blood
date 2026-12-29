@@ -1,12 +1,184 @@
 namespace freescape.engine
 
+// Port of resolve_message, set_hud, the timer part of hud_message_update and status_line
+// in crates/freescape-engine/src/main.rs.
+
 /// The text of a PRINT number: a message, or the lines of a riddle.
-pub fn Game.message(g: Game, number: u8) -> str { "" }
+pub fn Game.message(g: Game, number: u8) -> str {
+    if number >= 129 {
+        let r = (number - 129).to_u64()
+        if r < g.riddles.len() && g.riddles[r].lines.len() > 0 {
+            let out: str = ""
+            for i in 0u64..g.riddles[r].lines.len() {
+                if i > 0 { out.push("\n") }
+                out.push(g.riddles[r].lines[i].text)
+            }
+            return out
+        }
+        return "RIDDLE $r"
+    }
+    let n = number.to_u64()
+    if n < g.strings.len() { return g.strings[n].clone() }
+    "Message $number"
+}
 
 /// Shows a text for some seconds, or queues it behind the one that is showing.
-pub fn Play.say(mut p: Play, text: str, seconds: f32) {}
+pub fn Play.say(mut p: Play, text: str, seconds: f32) {
+    if p.message.text.len() > 0 && p.message.seconds > 0.0 {
+        if p.message.text == text { return }
+        if p.waiting.len() > 0 && p.waiting[p.waiting.len() - 1].text == text { return }
+        if p.waiting.len() >= 4 {
+            if (try p.waiting.remove(0)).ok() is .Some(_) { }
+        }
+        p.waiting.push(Message { text: text.clone(), seconds: seconds })
+    } else {
+        p.message = Message { text: text.clone(), seconds: seconds }
+    }
+}
 
-pub fn Play.tick_messages(mut p: Play, dt: f32) {}
+pub fn Play.tick_messages(mut p: Play, dt: f32) {
+    if p.message.seconds > 0.0 { p.message.seconds -= dt }
+    if p.message.seconds <= 0.0 && p.waiting.len() > 0 {
+        if (try p.waiting.remove(0)).ok() is .Some(next) { p.message = next }
+    }
+}
 
 /// Keys, score, strength and spirits, as the original's menu writes them.
-pub fn Play.status(p: Play, g: Game) -> str { "" }
+pub fn Play.status(p: Play, g: Game) -> str {
+    let keys = p.keys.len()
+    let score = p.state.vars[61]
+    let shield = p.state.vars[29]
+    let spirits = p.state.vars[28]
+    let keys_text = if 141 < g.strings.len() { g.strings[141].replace("X", "$keys").trim() } else { "$keys KEYS COLLECTED" }
+    let clamped = if shield < 0 { 0 } else if shield > 24 { 24 } else { shield }
+    let tier = clamped.to_u64() / 6
+    let tier_text = if 135 + tier < g.strings.len() { g.strings[135 + tier].trim() } else { "?" }
+    let spirits_text = if 133 < g.strings.len() { g.strings[133].replace("X", "$spirits").trim() } else { "$spirits DESTROYED" }
+    let score_text = zero_padded(score, 7)
+    "$keys_text · $score_text · $tier_text · $spirits_text"
+}
+
+/// A number with its sign first and zeros before the digits, as `{:07}` writes it.
+priv fn zero_padded(x: i32, width: u64) -> str {
+    let v = x.to_i64()
+    let sign: str = if v < 0 { "-" } else { "" }
+    let mag: u64 = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+    let digits: str = "$mag"
+    let used = sign.len() + digits.len()
+    let out: str = sign
+    if used < width {
+        for _ in 0u64..width - used { out.push("0") }
+    }
+    out.push(digits)
+    out
+}
+
+test "a message shows at once and a second one waits behind it" {
+    let p = test_play()
+    p.say("first", 1.0)
+    p.say("second", 1.0)
+    assert p.message.text == "first"
+    assert p.waiting.len() == 1
+    assert p.waiting[0].text == "second"
+}
+
+test "the queue keeps four messages and drops the oldest" {
+    let p = test_play()
+    for t in ["a", "b", "c", "d", "e", "f"] { p.say(t, 1.0) }
+    assert p.message.text == "a"
+    assert p.waiting.len() == 4
+    assert p.waiting[0].text == "c"
+    assert p.waiting[3].text == "f"
+}
+
+test "the same text twice in a row is shown and queued once" {
+    let p = test_play()
+    p.say("same", 1.0)
+    p.say("same", 1.0)
+    assert p.waiting.len() == 0
+    p.say("next", 1.0)
+    p.say("next", 1.0)
+    assert p.waiting.len() == 1
+}
+
+test "a queued message takes over when the shown one runs out" {
+    let p = test_play()
+    p.say("first", 1.0)
+    p.say("second", 3.0)
+    p.tick_messages(0.5)
+    assert p.message.text == "first"
+    p.tick_messages(0.5)
+    assert p.message.text == "second"
+    assert p.message.seconds == 3.0
+    assert p.waiting.len() == 0
+}
+
+test "a riddle with lines joins them with newlines" {
+    let g = test_game(["", ""], [test_riddle(["one", "two"])])
+    assert g.message(129) == "one\ntwo"
+}
+
+test "a riddle without lines gives its number" {
+    let g = test_game(["", ""], [test_riddle([])])
+    assert g.message(129) == "RIDDLE 0"
+    assert g.message(130) == "RIDDLE 1"
+}
+
+test "a missing string gives Message and its number" {
+    let g = test_game(["zero", "one"], [])
+    assert g.message(1) == "one"
+    assert g.message(7) == "Message 7"
+}
+
+test "the score is padded to seven digits with the sign first" {
+    assert zero_padded(42, 7) == "0000042"
+    assert zero_padded(-42, 7) == "-000042"
+    assert zero_padded(12345678, 7) == "12345678"
+}
+
+priv fn test_play() -> Play {
+    Play {
+        state: freescape.data.FclState.new(),
+        world: freescape.data.World.new(1),
+        level: test_level(),
+        remaps: [],
+    }
+}
+
+priv fn test_level() -> Level {
+    Level {
+        area_id: 1,
+        name: "test",
+        scale: 1,
+        objects: [],
+        scenery: [],
+        colliders: [],
+        supports: [],
+        volumes: [],
+        targets: [],
+        conditions: [],
+        floor_y: 0.0,
+        sky: [0.0; 3],
+        usual_bg: [0.0; 3],
+        under_fire_bg: [0.0; 3],
+    }
+}
+
+priv fn test_game(move strings: Vec<str>, move riddles: Vec<freescape.data.Riddle>) -> Game {
+    Game {
+        db: [],
+        castle: freescape.data.CastleDb { number_of_areas: 0, start_area: 0, start_entrance: 0, color_map: [], areas: [] },
+        strings: strings,
+        shared: [],
+        riddles: riddles,
+        conditions: [],
+    }
+}
+
+priv fn test_riddle(lines: [str]) -> freescape.data.Riddle {
+    let out: Vec<freescape.data.RiddleLine> = []
+    for i in 0u64..lines.len() {
+        out.push(freescape.data.RiddleLine { dx: 0, dy: 0, text: lines[i].clone() })
+    }
+    freescape.data.Riddle { x: 0, y: 0, lines: out }
+}

@@ -1,16 +1,302 @@
 namespace freescape.app
 
 // The flat picture over the scene. It is made as a list, so that it can be tested without
-// a window. Coordinates are window pixels; colours are 0xAABBGGRR.
+// a window. Coordinates are window pixels; colours are 0xAABBGGRR. Positions are given for
+// the original's 1280 x 720 window and scaled to the real one.
 
 pub enum Item {
     Rect { x: f32, y: f32, w: f32, h: f32, colour: u32 }
     /// The border art, 320 x 200, stretched over the window.
     Border
-    /// Top left corner; `size` is the height of the letters in pixels.
+    /// Top left corner, or the middle of the text's width when `centred`; `size` is the
+    /// height of the letters in pixels.
     Text { x: f32, y: f32, size: f32, colour: u32, centred: bool, text: str }
 }
 
-/// `font`: glyphs from freescape.data.font_glyphs. `intro` = seconds since the title came up,
-/// `.None` when it is gone.
-pub fn hud(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, w: f32, h: f32, intro: Option<f32>) -> Vec<Item> { [] }
+const AMBER: u32 = 0xF266D0FF
+const AMBER_FLASH: u32 = 0xF2FFFFFF
+const WHITE: u32 = 0xFFFFFFFF
+const BLACK: u32 = 0xFF000000
+/// Strength backing: black at 60 %.
+const BACKING: u32 = 0x99000000
+/// Strength fill: green at 90 %.
+const FILL: u32 = 0xE600AA00
+/// Area name: (82, 255, 82).
+const NAME_GREEN: u32 = 0xFF52FF52
+/// Title plate: 90 % of a dark brown.
+const PLATE: u32 = 0xE603080D
+const TITLE: u32 = 0xFF55FFFF
+const SUBTITLE: u32 = 0xFFAAAAAA
+const CREDIT: u32 = 0xFF888888
+const PROMPT: u32 = 0xFFBBEEFF
+/// Line height in multiples of the letter size.
+const LINE: f32 = 1.2
+/// Seconds before the title accepts a key; the prompt says "loading..." until then.
+const INTRO_READY: f32 = 2.5
+
+/// `font`: glyphs from freescape.data.font_glyphs (none: the area name is plain text).
+/// `intro` = seconds since the title came up, `.None` when it is gone.
+pub fn hud(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, w: f32, h: f32, intro: Option<f32>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    items.push(Item.Border)
+    push_strength(mut items, w, h, p.state.shield, p.state.max_shield)
+    push_area_name(mut items, p.level.name, font, w, h)
+    if p.message.seconds > 0.0 { push_message(mut items, p.message.text, w, h) }
+    push_crosshair(mut items, w, h, p.flash > 0.0)
+    match p.ending {
+        .Playing => {}
+        _ => push_ending(mut items, p.status(g), w, h),
+    }
+    // The title comes last, so its plate covers the crosshair and the messages.
+    if intro is .Some(secs) { push_title(mut items, secs, w, h) }
+    items
+}
+
+/// A distance given in 1280-wide units, in pixels of this window.
+priv fn wide(w: f32, v: f32) -> f32 {
+    v * w / 1280.0
+}
+
+/// A distance given in 720-high units, in pixels of this window.
+priv fn tall(h: f32, v: f32) -> f32 {
+    v * h / 720.0
+}
+
+/// A distance given in the 320 x 200 picture of the original, horizontally.
+priv fn picture_x(w: f32, v: f32) -> f32 {
+    v * w / 320.0
+}
+
+/// A distance given in the 320 x 200 picture of the original, vertically.
+priv fn picture_y(h: f32, v: f32) -> f32 {
+    v * h / 200.0
+}
+
+/// Width of the strength fill in 1280-wide units: 4 when empty, 252 when full.
+priv fn strength_width(shield: i32, max_shield: i32) -> f32 {
+    let top: i32 = if max_shield < 1 { 1 } else { max_shield }
+    let s: i32 = if shield < 0 { 0 } else if shield > max_shield { max_shield } else { shield }
+    4.0 + 248.0 * (s.to_f32() / top.to_f32())
+}
+
+priv fn push_strength(mut out: Vec<Item>, w: f32, h: f32, shield: i32, max_shield: i32) {
+    out.push(Item.Rect { x: wide(w, 544.0), y: tall(h, 576.0), w: wide(w, 256.0), h: tall(h, 36.0), colour: BACKING })
+    out.push(Item.Rect { x: wide(w, 546.0), y: tall(h, 578.0), w: wide(w, strength_width(shield, max_shield)), h: tall(h, 32.0), colour: FILL })
+}
+
+/// The area name in the game's font when the glyphs are there, else as plain text, on a
+/// black backing at 97..232 x 178..191 of the picture.
+priv fn push_area_name(mut out: Vec<Item>, name: str, font: Vec<Vec<u8>>, w: f32, h: f32) {
+    out.push(Item.Rect { x: picture_x(w, 97.0), y: picture_y(h, 178.0), w: picture_x(w, 135.0), h: picture_y(h, 13.0), colour: BLACK })
+    if font.len() == 0 {
+        let size: f32 = tall(h, 24.0)
+        let top: f32 = picture_y(h, 178.0) + (picture_y(h, 13.0) - size) / 2.0
+        out.push(Item.Text { x: picture_x(w, 164.5), y: top, size: size, colour: NAME_GREEN, centred: true, text: name.clone() })
+        return
+    }
+    // Nine pixels per letter; a character the font lacks still takes its place.
+    let ci: u64 = 0
+    for ch in name.chars() {
+        if ch >= 32 {
+            let idx: u64 = (ch - 32).to_u64()
+            if idx < font.len() {
+                push_glyph(mut out, font[idx], 97.0 + ci.to_f32() * 9.0, w, h)
+            }
+        }
+        ci += 1
+    }
+}
+
+/// One letter: a 9 x 8 grid, pixel (row, col) at byte row * 16 + col; runs of a row are one Rect.
+priv fn push_glyph(mut out: Vec<Item>, g: Vec<u8>, x0: f32, w: f32, h: f32) {
+    for r in 0u64..8 {
+        for run in glyph_runs(g, r) {
+            out.push(Item.Rect {
+                x: picture_x(w, x0 + run[0].to_f32()),
+                y: picture_y(h, 182.0 + r.to_f32()),
+                w: picture_x(w, (run[1] - run[0]).to_f32()),
+                h: picture_y(h, 1.0),
+                colour: NAME_GREEN,
+            })
+        }
+    }
+}
+
+/// The lit runs `[start, end)` of one glyph row.
+priv fn glyph_runs(g: Vec<u8>, row: u64) -> Vec<[u64; 2]> {
+    let runs: Vec<[u64; 2]> = []
+    let start: u64 = 0
+    let open: bool = false
+    for c in 0u64..9 {
+        let on: bool = row * 16 + c < g.len() && g[row * 16 + c] != 0
+        if on && !open {
+            start = c
+            open = true
+        }
+        if !on && open {
+            runs.push([start, c])
+            open = false
+        }
+    }
+    if open { runs.push([start, 9]) }
+    runs
+}
+
+/// The message, one white line per riddle line, above the bottom edge with its shadow.
+priv fn push_message(mut out: Vec<Item>, text: str, w: f32, h: f32) {
+    let size: f32 = tall(h, 26.0)
+    // Estimate: a letter is half the size wide; a line may be as wide as the window.
+    let lines: Vec<str> = message_lines(text, (w / (0.5 * size)).to_u64())
+    let n: u64 = lines.len()
+    for i in 0u64..n {
+        let line: str = lines[i].clone()
+        if line.is_empty() { continue }
+        push_shadowed(mut out, w / 2.0, line_top(i, n, h, size), size, WHITE, true, line, h)
+    }
+}
+
+/// Top of line `i` of `n`: the last line sits 12 px (of 720) above the bottom edge; the others grow upwards.
+priv fn line_top(i: u64, n: u64, h: f32, size: f32) -> f32 {
+    h - tall(h, 12.0) - (n - i).to_f32() * size * LINE
+}
+
+/// Splits at the riddle's own line ends, then wraps each at spaces to `max_chars` bytes.
+priv fn message_lines(text: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in text.split("\n") {
+        let cur: str = ""
+        for word in para.split(" ") {
+            if cur.is_empty() {
+                cur = word.clone()
+            } else if cur.len() + 1 + word.len() <= max_chars {
+                cur.push(" ")
+                cur.push(word)
+            } else {
+                out.push(cur.clone())
+                cur = word.clone()
+            }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+priv fn push_crosshair(mut out: Vec<Item>, w: f32, h: f32, flash: bool) {
+    let colour: u32 = if flash { AMBER_FLASH } else { AMBER }
+    let cx: f32 = w / 2.0
+    let cy: f32 = h / 2.0
+    out.push(Item.Rect { x: cx - wide(w, 10.0), y: cy - tall(h, 1.0), w: wide(w, 20.0), h: tall(h, 2.0), colour: colour })
+    out.push(Item.Rect { x: cx - wide(w, 1.0), y: cy - tall(h, 10.0), w: wide(w, 2.0), h: tall(h, 20.0), colour: colour })
+}
+
+/// The status line at the top and the restart hint below the middle, once the game has ended.
+priv fn push_ending(mut out: Vec<Item>, status: str, w: f32, h: f32) {
+    push_shadowed(mut out, w / 2.0, tall(h, 12.0), tall(h, 20.0), WHITE, true, status, h)
+    push_shadowed(mut out, w / 2.0, h / 2.0 + tall(h, 40.0), tall(h, 26.0), WHITE, true, "R: restart", h)
+}
+
+/// The title plate: a dark backdrop and the centred lines. Drawn last, so it covers the rest.
+priv fn push_title(mut out: Vec<Item>, secs: f32, w: f32, h: f32) {
+    out.push(Item.Rect { x: 0.0, y: 0.0, w: w, h: h, colour: PLATE })
+    // Column height: 72 + 24 + 20 + 28 letters, with gaps 16, 12 and 160 (in 720-high units).
+    let y: f32 = (h - tall(h, 360.8)) / 2.0
+    let y: f32 = push_centred(mut out, w, y, tall(h, 72.0), TITLE, "CASTLE  MASTER", h)
+    let y: f32 = push_centred(mut out, w, y + tall(h, 16.0), tall(h, 24.0), SUBTITLE, "Freescape Engine  ·  Blood Port", h)
+    let y: f32 = push_centred(mut out, w, y + tall(h, 12.0), tall(h, 20.0), CREDIT, "Originally by Incentive Software, 1990", h)
+    let text: str = prompt_text(secs)
+    if !text.is_empty() {
+        push_shadowed(mut out, w / 2.0, y + tall(h, 160.0), tall(h, 28.0), PROMPT, true, text, h)
+    }
+}
+
+/// Text of the title's prompt: "loading..." until 2.5 s, then the call to press, blinking once a second.
+priv fn prompt_text(secs: f32) -> str {
+    if secs < INTRO_READY {
+        "loading..."
+    } else if (secs * 2.0).to_u64() % 2 == 0 {
+        "CLICK OR PRESS ANY KEY TO BEGIN"
+    } else {
+        ""
+    }
+}
+
+/// A centred line; returns the top of the line below it.
+priv fn push_centred(mut out: Vec<Item>, w: f32, y: f32, size: f32, colour: u32, text: str, h: f32) -> f32 {
+    push_shadowed(mut out, w / 2.0, y, size, colour, true, text, h)
+    y + size * LINE
+}
+
+/// Text with a black shadow 2 px (of 720) down and to the right.
+priv fn push_shadowed(mut out: Vec<Item>, x: f32, y: f32, size: f32, colour: u32, centred: bool, text: str, h: f32) {
+    let d: f32 = tall(h, 2.0)
+    out.push(Item.Text { x: x + d, y: y + d, size: size, colour: BLACK, centred: centred, text: text.clone() })
+    out.push(Item.Text { x: x, y: y, size: size, colour: colour, centred: centred, text: text.clone() })
+}
+
+test "the strength fill is 252 wide when full, 128 at half and 4 when empty" {
+    assert strength_width(24, 24) == 252.0
+    assert strength_width(12, 24) == 128.0
+    assert strength_width(0, 24) == 4.0
+    assert strength_width(-3, 24) == 4.0
+    assert strength_width(30, 24) == 252.0
+}
+
+test "a glyph row merges neighbouring pixels into one run" {
+    let g: Vec<u8> = Vec.filled<u8>(128, 0)
+    g[17] = 1
+    g[18] = 1
+    g[19] = 1
+    g[21] = 1
+    let runs: Vec<[u64; 2]> = glyph_runs(g, 1)
+    assert runs.len() == 2
+    assert runs[0] == [1, 4]
+    assert runs[1] == [5, 6]
+    assert glyph_runs(g, 0).len() == 0
+}
+
+test "message lines grow upwards from the bottom edge" {
+    let top0: f32 = line_top(0, 2, 720.0, 26.0)
+    let top1: f32 = line_top(1, 2, 720.0, 26.0)
+    assert top0 < top1
+    assert (top1 - 676.8).abs() < 0.01
+    assert (top0 - 645.6).abs() < 0.01
+}
+
+test "a long message line wraps at spaces" {
+    let lines: Vec<str> = message_lines("aaa bbb ccc", 7)
+    assert lines.len() == 2
+    assert lines[0] == "aaa bbb"
+    assert lines[1] == "ccc"
+    assert message_lines("one\ntwo", 80).len() == 2
+}
+
+test "the title plate is drawn after the crosshair, so it covers it" {
+    let items: Vec<Item> = []
+    push_crosshair(mut items, 1280.0, 720.0, false)
+    let at: u64 = items.len()
+    push_title(mut items, 0.5, 1280.0, 720.0)
+    assert items.len() > at
+    match items[at] {
+        .Rect { w, h, colour, .. } => {
+            assert w == 1280.0
+            assert h == 720.0
+            assert colour == PLATE
+        }
+        _ => assert false,
+    }
+}
+
+test "the title prompt waits for 2.5 seconds, then blinks" {
+    assert prompt_text(1.0) == "loading..."
+    assert prompt_text(3.0) == "CLICK OR PRESS ANY KEY TO BEGIN"
+    assert prompt_text(3.5) == ""
+}
+
+test "the HUD scales with the window" {
+    assert wide(1280.0, 544.0) == 544.0
+    assert wide(2560.0, 544.0) == 1088.0
+    assert tall(720.0, 576.0) == 576.0
+    assert tall(1440.0, 576.0) == 1152.0
+    assert picture_x(640.0, 97.0) == 194.0
+    assert picture_y(400.0, 178.0) == 356.0
+}

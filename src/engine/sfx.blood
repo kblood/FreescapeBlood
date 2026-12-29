@@ -1,6 +1,133 @@
 namespace freescape.engine
 
+// Port of crates/freescape-engine/src/sfx.rs: the sound table and the synthesis. The original
+// sample bank is not on disk, so each sound is a square, saw, triangle or sine with an
+// exponential decay, as in the WebAudio port.
+
 pub const SAMPLE_RATE: u32 = 44100
 
+/// vr-sound.js BASE_SFX_GAIN.
+const BASE_GAIN: f32 = 0.15
+
+@derive(Copy)
+enum Wave {
+    Square
+    Saw
+    Triangle
+    Sine
+}
+
+@derive(Copy)
+struct SoundDef {
+    freq: f32
+    dur: f32
+    wave: Wave
+    slide_to: Option<f32>
+}
+
+/// SOUND_TABLE from vr-sound.js (ScummVM Castle ids, approximate envelopes).
+fn def_for(id: u8) -> SoundDef {
+    match id {
+        1 => SoundDef { freq: 220.0, dur: 0.04, wave: .Square, slide_to: .None }
+        2 => SoundDef { freq: 1200.0, dur: 0.06, wave: .Square, slide_to: .None }
+        3 => SoundDef { freq: 80.0, dur: 0.10, wave: .Saw, slide_to: .None }
+        4 => SoundDef { freq: 880.0, dur: 0.18, wave: .Triangle, slide_to: .Some(1760.0) }
+        5 => SoundDef { freq: 110.0, dur: 0.30, wave: .Saw, slide_to: .None }
+        6 => SoundDef { freq: 660.0, dur: 0.10, wave: .Square, slide_to: .None }
+        7 => SoundDef { freq: 200.0, dur: 0.20, wave: .Saw, slide_to: .Some(80.0) }
+        8 => SoundDef { freq: 440.0, dur: 0.06, wave: .Triangle, slide_to: .None }
+        9 => SoundDef { freq: 523.0, dur: 0.22, wave: .Triangle, slide_to: .None }
+        13 => SoundDef { freq: 60.0, dur: 0.35, wave: .Sine, slide_to: .None }
+        // Unknown ids: the JS default.
+        _ => SoundDef { freq: 440.0, dur: 0.05, wave: .Square, slide_to: .None }
+    }
+}
+
 /// The samples of a sound number, mono, from -1 to 1, gain included.
-pub fn synthesize(sound: u8) -> Vec<f32> { [] }
+pub fn synthesize(sound: u8) -> Vec<f32> {
+    render(def_for(sound))
+}
+
+fn render(def: SoundDef) -> Vec<f32> {
+    let rate: f32 = SAMPLE_RATE.to_f32()
+    let n = (def.dur * rate).to_u64()
+    let tau: f32 = 2.0 * std.f32.PI
+    let attack: f32 = 0.005 * rate
+    let decay_len: f32 = std.f32.max(def.dur - 0.005, 0.001)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let phase: f32 = 0.0
+    for i in 0u64..n {
+        let t: f32 = i.to_f32() / rate
+        // Exponential pitch slide (JS: exponentialRampToValueAtTime).
+        let f: f32 = match def.slide_to {
+            .Some(to) => def.freq * (to / def.freq).pow(std.f32.min(t / def.dur, 1.0))
+            .None => def.freq
+        }
+        phase += tau * f / rate
+        if phase >= tau { phase -= tau }
+        let s: f32 = match def.wave {
+            .Square => if phase < std.f32.PI { 1.0 } else { -1.0 }
+            .Saw => 2.0 * (phase / tau) - 1.0
+            .Triangle => {
+                let p = phase / std.f32.PI
+                if p < 1.0 { 2.0 * p - 1.0 } else { 3.0 - 2.0 * p }
+            }
+            .Sine => phase.sin()
+        }
+        // Envelope: linear attack to 1.0 over 5 ms, then exponential decay to 0.0001 by the end
+        // (JS: two exponentialRampToValueAtTime calls).
+        let g: f32 = if i.to_f32() < attack {
+            i.to_f32() / attack
+        } else {
+            let prog = std.f32.clamp((t - 0.005) / decay_len, 0.0, 1.0)
+            let floor: f32 = 0.0001
+            floor.pow(prog)
+        }
+        out.push(s * g * BASE_GAIN)
+    }
+    out
+}
+
+test "a sound has the length of its duration" {
+    assert synthesize(4).len() == 7938
+    assert synthesize(1).len() == 1764
+}
+
+test "the first sample is silent and the attack rises" {
+    let s = synthesize(8)
+    assert s[0] == 0.0
+    assert s[1].abs() < 0.001
+    assert s[100].abs() > s[1].abs()
+}
+
+test "a sound decays to a quiet tail" {
+    let s = synthesize(13)
+    let n = s.len()
+    let peak: f32 = 0.0
+    for i in 0u64..n / 2 { peak = std.f32.max(peak, s[i].abs()) }
+    let tail: f32 = 0.0
+    for i in n - 200..n { tail = std.f32.max(tail, s[i].abs()) }
+    assert peak > 0.1
+    assert tail < peak * 0.01
+}
+
+test "a slide rises in pitch over the sound" {
+    let s = synthesize(4)
+    let n = s.len()
+    let early = 0u64
+    let late = 0u64
+    for i in 1u64..2000 {
+        if (s[i] < 0.0) != (s[i - 1] < 0.0) { early += 1 }
+    }
+    for i in n - 2000 + 1..n - 1 {
+        if (s[i] < 0.0) != (s[i - 1] < 0.0) { late += 1 }
+    }
+    assert late > early
+}
+
+test "an unknown number plays the default blip" {
+    let d = synthesize(99)
+    assert d.len() == synthesize(10).len()
+    assert d.len() == synthesize(0).len()
+    assert d.len() == 2205
+}

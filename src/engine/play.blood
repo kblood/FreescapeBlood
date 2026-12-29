@@ -5,6 +5,7 @@ namespace freescape.engine
 
 /// What the player asks for in one step. Shoot, use, crawl and restart are true only in the
 /// step where the key goes down.
+@derive(Copy)
 pub struct Input {
     pub forward: bool = false
     pub back: bool = false
