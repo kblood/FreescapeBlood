@@ -1,14 +1,16 @@
 # Porting in lanes
 
 Reference: `R` = `C:/Modding/CastleMaster/FreescapeBevy/crates/freescape-engine/src/main.rs` (READ ONLY;
-never write in FreescapeBevy or in the main checkout `C:/Modding/CastleMaster/FreescapeBlood`).
+never write in FreescapeBevy).
 Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBevy/tests/data`
 (CMEDF, CMLE, CME.EXE, CME.DAT).
 
 ## Rules
-- Work in your own worktree. Edit ONLY the files your lane owns. Keep the signatures in `src/engine/play.blood`,
-  `src/host/host.blood` and the stubs you replace: other lanes call them. Need a change there? Say so in your
-  report; do not make it. Other lanes' functions are stubs in your worktree: call them as if they worked.
+- All lanes work in the SAME folder, `C:/Modding/CastleMaster/FreescapeBlood`, at the same time. Edit ONLY the
+  files your lane owns. No git commands that change anything (add, commit, checkout, stash, reset, clean):
+  the integrator commits. Keep the signatures in `src/engine/play.blood`, `src/host/host.blood` and the stubs
+  you replace: other lanes call them. Need a change there? Say so in your report; do not make it. Other lanes'
+  functions may still be stubs: call them as if they worked.
 - Port the behaviour exactly, line by line, including order and float arithmetic (f32, same order of
   operations): a test replays random play against the Rust original and compares bit for bit. Better structure
   and speed are welcome where the results stay the same. Behaviour differs only where listed below. Think you
@@ -18,14 +20,14 @@ Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBev
   `C:/Users/Caldor/AppData/Local/Programs/Blood/share/blood/skill/`: `SKILL.md` and `references/traps.md`; grep
   `std.sig` for library functions and `references/errors.md` for error codes. Then read `src/engine/solid.blood`,
   `src/engine/level.blood` and `src/data/fcl_vm.blood` as models of style.
-- Every run: `. tools/env.sh` (Git Bash) and then `"$BLOOD" check </dev/null`, `"$BLOOD" test </dev/null`,
-  `"$BLOOD" lint </dev/null`. All three must be clean for your files. `tools/parity.sh` does not work in worktrees;
-  the integrator runs it.
+- Every run (Git Bash, in the repo): `tools/lane.sh LANE check`, `... test`, `... lint`, `... build --release ENTRY
+  -o target/x.exe`. It builds the last commit plus your own files in `target/lanes/LANE`; that is where `target/x.exe`
+  ends up, and where you put your temporary files. Never run Blood on the repo itself. All must be clean for your files.
 - Write a few unit tests beside the code, on small made-up data. Test titles are sentences.
 - Comments, commits and docs in English, short, only what the code does not say.
 - Never show a window, play sound, use loops/nohup in the shell, start other agents, or kill processes you did not start.
-- Finish: commit on your branch (last line `Co-Authored-By: Claude <noreply@anthropic.com>`), do not merge or push.
-  Report: branch and commit, what is ported, what is not, bugs found in the original, results of check/test/lint.
+- Your last message is the report, at most 25 lines: what is ported, what is not, bugs found in the original,
+  what you optimised, results of check/test/lint.
 
 ## Blood in short
 - `let` is mutable; `let mut` is an error. `mut` at the call: `f(mut x)`; methods `x.f()` need none.
