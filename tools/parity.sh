@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 DATA="${1:-../FreescapeBevy/tests/data}"
 mkdir -p target
-"$BLOOD" build --release -o target/freescape-dump.exe < /dev/null &
+"$BLOOD" build --release freescape.tools.main -o target/freescape-dump.exe < /dev/null &
 blood=$!
 cargo build --release --quiet --manifest-path tools/rust-dump/Cargo.toml 2> target/rust-build.log || { cat target/rust-build.log; exit 1; }
 wait $blood

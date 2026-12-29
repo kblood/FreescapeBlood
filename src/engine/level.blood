@@ -14,6 +14,9 @@ pub struct Game {
     pub strings: Vec<str>
     /// Objects of area 255, shared by the other areas.
     pub shared: Vec<freescape.data.FObject>
+    pub riddles: Vec<freescape.data.Riddle>
+    /// Conditions that run in every area.
+    pub conditions: Vec<Vec<freescape.data.FclInstruction>>
 }
 
 pub struct Level {
@@ -29,6 +32,7 @@ pub struct Level {
     /// Boxes of all solid objects, for touch.
     pub volumes: Vec<Solid>
     pub targets: Vec<Target>
+    pub conditions: Vec<Vec<freescape.data.FclInstruction>>
     pub floor_y: f32
     pub sky: [f32; 3]
     pub usual_bg: [f32; 3]
@@ -43,7 +47,14 @@ pub fn Game.open(cmedf: [u8], cmle: [u8]) -> Option<Game> fails { std.Malformed 
     if castle.area(255) is .Some(a) {
         shared = freescape.data.parse_area_objects(db, a.offset, a.object_count) ?? []
     }
-    .Some(Game { db: db, castle: castle, strings: freescape.data.read_lang_strings(lang, 0x11, 400)?, shared: shared })
+    let conditions = parsed(freescape.data.parse_global_conditions(db))
+    .Some(Game { db: db, castle: castle, strings: freescape.data.read_lang_strings(lang, 0x11, 400)?, shared: shared, riddles: freescape.data.parse_castle_riddles(lang)?, conditions: conditions })
+}
+
+priv fn parsed(blocks: Vec<Vec<u8>>) -> Vec<Vec<freescape.data.FclInstruction>> {
+    let out: Vec<Vec<freescape.data.FclInstruction>> = []
+    for b in blocks { out.push(freescape.data.parse_fcl(b)) }
+    out
 }
 
 /// The object states an area starts with, from the flags in the file.
@@ -89,6 +100,7 @@ pub fn Game.level(g: Game, area_id: u8) -> Option<Level> {
         supports: supports
         volumes: volumes
         targets: targets
+        conditions: parsed(freescape.data.parse_area_conditions(g.db, a.offset, a.c_ptr))
         floor_y: if floor_y == std.f32.MAX { 0.0 } else { floor_y }
         sky: file_colour(g.castle.color_map, a.flags)
         usual_bg: file_colour(g.castle.color_map, a.usual_bg)

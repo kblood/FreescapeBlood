@@ -1,5 +1,12 @@
 Package {
     name: "freescape"
-    version: "0.2.0"
-    entry: "freescape.tools.main"
+    version: "0.3.0"
+    entry: "freescape.app.main"
+    ffi: Ffi {
+        symbols: ["fs_*"]
+        windows: Link {
+            c_sources: ["native/fs_host.c", "native/fs_audio.c"]
+            libs: ["d3d11", "dxgi", "d3dcompiler", "user32", "gdi32", "winmm", "ole32"]
+        }
+    }
 }

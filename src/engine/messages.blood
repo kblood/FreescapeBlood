@@ -1,0 +1,12 @@
+namespace freescape.engine
+
+/// The text of a PRINT number: a message, or the lines of a riddle.
+pub fn Game.message(g: Game, number: u8) -> str { "" }
+
+/// Shows a text for some seconds, or queues it behind the one that is showing.
+pub fn Play.say(mut p: Play, text: str, seconds: f32) {}
+
+pub fn Play.tick_messages(mut p: Play, dt: f32) {}
+
+/// Keys, score, strength and spirits, as the original's menu writes them.
+pub fn Play.status(p: Play, g: Game) -> str { "" }

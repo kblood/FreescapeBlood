@@ -1,0 +1,56 @@
+// Bindings to native/fs_host.c and native/fs_audio.c. Only the app uses them: the rules of
+// the game stay pure and testable.
+namespace freescape.host
+
+/// Two colours: the shader dithers between them when they differ. 0xAABBGGRR.
+@repr(C)
+@derive(Copy)
+pub struct Vertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub colour: u32
+    pub colour2: u32
+}
+
+pub extern service Native {
+    /// Flags: 1 = hidden, 2 = no vsync. 0 if it fails.
+    fn open(width: i32, height: i32, title: [u8], flags: i32) -> i32 = "fs_open";
+    fn close() = "fs_close";
+    /// Handles window messages; 0 when the window has been closed.
+    fn pump() -> i32 = "fs_pump";
+    /// Virtual key codes of Windows. "pressed" = went down since the last pump.
+    fn key_down(vk: i32) -> i32 = "fs_key_down";
+    fn key_pressed(vk: i32) -> i32 = "fs_key_pressed";
+    fn mouse_pressed(button: i32) -> i32 = "fs_mouse_pressed";
+    fn mouse_dx() -> i32 = "fs_mouse_dx";
+    fn mouse_dy() -> i32 = "fs_mouse_dy";
+    fn mouse_capture(on: i32) = "fs_mouse_capture";
+    fn mouse_captured() -> i32 = "fs_mouse_captured";
+    fn width() -> i32 = "fs_width";
+    fn height() -> i32 = "fs_height";
+    fn time_us() -> u64 = "fs_time_us";
+    /// The scene's triangles, kept until the next call.
+    fn scene(vertices: [Vertex]) = "fs_scene";
+    /// Triangles for this frame only, over the scene, with depth (shot streaks).
+    fn extra(vertices: [Vertex]) = "fs_extra";
+    /// Starts a frame. `matrix`: world to clip, 16 numbers, row by row, z from -w to w.
+    fn begin(matrix: [f32], backdrop: u32) = "fs_begin";
+    /// Sky behind the scene: RGBA picture repeated round the horizon. Empty = none.
+    fn sky(rgba: [u8], width: i32, height: i32) = "fs_sky";
+    /// The border art, RGBA; drawn by `border`.
+    fn border_art(rgba: [u8], width: i32, height: i32) = "fs_border_art";
+    fn border() = "fs_border";
+    fn rect(x: f32, y: f32, w: f32, h: f32, colour: u32) = "fs_rect";
+    /// UTF-8, one line.
+    fn text(x: f32, y: f32, size: f32, colour: u32, s: [u8]) = "fs_text";
+    fn text_width(s: [u8], size: f32) -> f32 = "fs_text_width";
+    /// The next `end` also writes the picture as a BMP file.
+    fn screenshot(path: [u8]) = "fs_screenshot";
+    fn end() = "fs_end";
+    /// 0 without a sound device; the other calls then do nothing.
+    fn audio_open() -> i32 = "fs_audio_open";
+    fn audio_close() = "fs_audio_close";
+    fn audio_stop() = "fs_audio_stop";
+    fn audio_play(samples: [f32]) = "fs_audio_play";
+}

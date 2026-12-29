@@ -1,0 +1,18 @@
+namespace freescape.engine
+
+/// A new game at the start area's entrance.
+pub fn Play.new(g: Game) -> Option<Play> {
+    let world = freescape.data.World.new(g.castle.start_area)
+    g.start_states(mut world)
+    let .Some(level) = g.level(g.castle.start_area) else { return .None }
+    .Some(Play { state: freescape.data.FclState.new(), world: world, level: level, remaps: Vec.filled<Vec<freescape.data.Remap>>(256, []) })
+}
+
+/// One step of the whole game.
+pub fn Play.step(mut p: Play, g: Game, input: Input, dt: f32) {}
+
+/// Goes to another area at once.
+pub fn Play.enter(mut p: Play, g: Game, area: u8, entrance: u8) {}
+
+/// Where the picture is seen from: out of the walls, shaking when haunted.
+pub fn Play.camera(p: Play) -> Camera { Camera { pos: p.pos } }

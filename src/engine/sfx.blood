@@ -1,0 +1,6 @@
+namespace freescape.engine
+
+pub const SAMPLE_RATE: u32 = 44100
+
+/// The samples of a sound number, mono, from -1 to 1, gain included.
+pub fn synthesize(sound: u8) -> Vec<f32> { [] }

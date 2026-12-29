@@ -1,0 +1,11 @@
+namespace freescape.app
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, freescape.host.Native } { run() }
+}
+
+fn run() -> u8 needs { freescape.host.Native } {
+    if freescape.host.Native.open(1280, 720, "Castle Master", 3) == 0 { return 1 }
+    freescape.host.Native.close()
+    0
+}

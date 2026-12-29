@@ -1,0 +1,10 @@
+namespace freescape.engine
+
+/// The colours of an area: dithered pairs and remaps.
+pub fn Play.paint(p: Play, g: Game) -> Paint { Paint { color_map: g.castle.color_map.clone() } }
+
+/// All triangles of the area as it is now, with the ground outdoors.
+pub fn Play.triangles(p: Play, g: Game) -> Vec<Tri> { p.level.triangles(p.world, p.paint(g)) }
+
+/// The colour behind everything.
+pub fn Play.backdrop(p: Play) -> [f32; 3] { if p.under_fire { p.level.under_fire_bg } else { p.level.sky } }

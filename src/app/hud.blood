@@ -1,0 +1,16 @@
+namespace freescape.app
+
+// The flat picture over the scene. It is made as a list, so that it can be tested without
+// a window. Coordinates are window pixels; colours are 0xAABBGGRR.
+
+pub enum Item {
+    Rect { x: f32, y: f32, w: f32, h: f32, colour: u32 }
+    /// The border art, 320 x 200, stretched over the window.
+    Border
+    /// Top left corner; `size` is the height of the letters in pixels.
+    Text { x: f32, y: f32, size: f32, colour: u32, centred: bool, text: str }
+}
+
+/// `font`: glyphs from freescape.data.font_glyphs. `intro` = seconds since the title came up,
+/// `.None` when it is gone.
+pub fn hud(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, w: f32, h: f32, intro: Option<f32>) -> Vec<Item> { [] }

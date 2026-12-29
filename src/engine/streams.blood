@@ -1,0 +1,13 @@
+namespace freescape.engine
+
+/// Runs one program and carries out what it asks for. True if the area is to change.
+pub fn Play.run(mut p: Play, g: Game, program: Vec<freescape.data.FclInstruction>, trigger: freescape.data.Condition) -> bool { false }
+
+/// Runs the area's conditions, then the global ones.
+pub fn Play.run_conditions(mut p: Play, g: Game, trigger: freescape.data.Condition) {}
+
+/// Makes the program's first GOTO the pending one.
+pub fn Play.take_goto(mut p: Play) {}
+
+/// Shows the next hop of a cinematic when its time has come.
+pub fn Play.tick_cinematic(mut p: Play, g: Game, dt: f32) {}

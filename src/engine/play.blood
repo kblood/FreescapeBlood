@@ -1,0 +1,124 @@
+namespace freescape.engine
+
+// The game in progress. This file holds the types all parts share; the rules lie in
+// messages, rules, streams, groups, player and scene.
+
+/// What the player asks for in one step. Shoot, use, crawl and restart are true only in the
+/// step where the key goes down.
+pub struct Input {
+    pub forward: bool = false
+    pub back: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    /// Mouse movement in pixels, right and down.
+    pub look: [f32; 2] = [0.0, 0.0]
+    pub shoot: bool = false
+    pub reach: bool = false
+    pub crawl: bool = false
+    pub restart: bool = false
+}
+
+pub struct Message {
+    pub text: str
+    pub seconds: f32
+}
+
+/// One animated group (type 15) of one area. It lives as long as the game does.
+pub struct GroupState {
+    pub area: u8
+    pub id: u8
+    /// The next operation; -1 = rewound or finished.
+    pub step: i32 = 0
+    pub active: bool = true
+    pub destroyed: bool = false
+    /// How far each child has moved, in metres, in the order of `children`.
+    pub moved: Vec<[f32; 3]> = []
+    /// Ids of the children that exist in the area.
+    pub children: Vec<u8> = []
+}
+
+/// An object that a group has moved.
+@derive(Copy)
+pub struct Shift {
+    pub id: u8
+    pub by: [f32; 3]
+}
+
+/// A chain of GOTOs shown one by one; then the program runs on.
+pub struct Cinematic {
+    pub steps: Vec<freescape.data.Place>
+    pub next: u64 = 0
+    pub wait: f32 = 0.0
+    pub program: Vec<freescape.data.FclInstruction>
+    pub trailing_from: u64
+    pub trigger: freescape.data.Condition
+}
+
+/// The streak of a shot.
+@derive(Copy)
+pub struct Tracer {
+    pub from: [f32; 3]
+    pub dir: [f32; 3]
+    pub length: f32
+    pub remaining: f32
+}
+
+@derive(Copy, Eq)
+pub enum Ending {
+    Playing
+    Won
+    Lost
+}
+
+pub struct Play {
+    pub state: freescape.data.FclState
+    pub world: freescape.data.World
+    pub level: Level
+    /// Colour remaps (SPFX) by area id, 256 lists.
+    pub remaps: Vec<Vec<freescape.data.Remap>>
+    pub groups: Vec<GroupState> = []
+    /// The eye. Yaw and pitch are radians: yaw 0 looks along -z, more turns towards -x.
+    pub pos: [f32; 3] = [0.0, 0.0, 0.0]
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub crawling: bool = false
+    pub ending: Ending = .Playing
+
+    pub message: Message = Message { text: "", seconds: 0.0 }
+    /// Messages that wait, at most 4.
+    pub waiting: Vec<Message> = []
+
+    pub goto: Option<freescape.data.Place> = .None
+    pub cinematic: Option<Cinematic> = .None
+
+    pub keys: Vec<u8> = []
+    pub spirits_meter: i32 = 32
+    pub last_minute_half: i64 = 9223372036854775807
+    pub countdown: i64 = 2147483639
+    pub countdown_part: f32 = 0.0
+
+    pub group_part: f32 = 0.0
+    pub sensor_part: f32 = 0.0
+    pub timeout_part: f32 = 0.0
+    /// A live sensor haunts the area.
+    pub under_fire: bool = false
+    pub creature_started: bool = false
+
+    pub last_collided: Option<u8> = .None
+    /// Volumes the player is inside, sorted by id.
+    pub inside: Vec<u8> = []
+    pub standing_on: Option<u8> = .None
+
+    /// Seconds played: drives the shaking of haunted areas.
+    pub clock: f32 = 0.0
+    pub tracers: Vec<Tracer> = []
+    /// Seconds left of the crosshair's flash.
+    pub flash: f32 = 0.0
+
+    /// The picture's triangles must be made again. The app clears it.
+    pub changed: bool = true
+    /// Sounds asked for. The app plays them and clears the list; `hush` cuts the ones
+    /// still ringing first.
+    pub sounds: Vec<u8> = []
+    pub hush: bool = false
+}

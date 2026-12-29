@@ -1,0 +1,4 @@
+namespace freescape.engine
+
+/// Castle Master's own rules: keys, countdown, spirits meter, winning and losing.
+pub fn Play.castle_rules(mut p: Play, g: Game, dt: f32) {}

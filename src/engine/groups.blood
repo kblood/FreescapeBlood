@@ -1,0 +1,18 @@
+namespace freescape.engine
+
+/// Adds the level's groups that the game does not have yet.
+pub fn Play.add_groups(mut p: Play) {}
+
+/// STARTANIM on a group's id or on the id of one of its children.
+pub fn Play.start_group(mut p: Play, target: u8) {}
+
+/// Steps the area's groups five times a second.
+pub fn Play.tick_groups(mut p: Play, g: Game, dt: f32) {}
+
+/// Sensors: ghosts wake up, and strength drains.
+pub fn Play.tick_sensors(mut p: Play, dt: f32) {}
+
+/// The objects of the area that groups have moved from their place.
+pub fn Play.shifts(p: Play) -> Vec<Shift> { [] }
+
+pub fn shift_of(shifts: Vec<Shift>, id: u8) -> [f32; 3] { [0.0; 3] }
