@@ -1,0 +1,119 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/bin_img.rs: ScummVM's RLE 8-bit images
+// (loaders/8bitImage.cpp) and the raw planar frames of games/castle/dos.cpp.
+// decode_title_image is not ported: it is marked UNSOLVED in the Rust version.
+
+pub const SCREEN_W: u64 = 320
+pub const SCREEN_H: u64 = 200
+
+/// The view inside the border: x0, y0, x1, y1.
+pub const VIEW_RECT: [u64; 4] = [40, 32, 280, 152]
+
+/// The EGA palette as 0xRRGGBB, after ScummVM's RGB565 round trip.
+pub const EGA_PALETTE: [u32; 16] = [
+    0x000000, 0x0000AC, 0x00AA00, 0x00AAAC, 0xAC0000, 0xAC00AC, 0xAC5500, 0xACAAAC,
+    0x525552, 0x5255FF, 0x52FF52, 0x52FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+]
+
+/// Decodes `rows` rows of `w` pixels at `offset`: a big-endian size (zero: no size field),
+/// then four RLE bit planes per row. `.None` if the data ends early or the size is wrong.
+pub fn decode_rows_w(data: [u8], offset: u64, rows: u64, w: u64) -> Option<Vec<u8>> {
+    if offset + 2 > data.len() { return .None }
+    let size = data[offset].to_u64() * 256 + data[offset + 1].to_u64()
+    let start = if size != 0 { offset + 2 } else { offset }
+    let pos = start
+    let out: Vec<u8> = Vec.filled<u8>(w * rows, 0)
+    for row in 0..rows {
+        for plane in 0u8..4 {
+            let bit: u8 = 1u8 << plane
+            let col: u64 = 0
+            while col < w {
+                // One command: a run of one byte, or count separate bytes.
+                if pos + 2 > data.len() { return .None }
+                let code = data[pos].to_u64()
+                pos += 1
+                let run = code >= 0x80
+                let count = if run { 257 - code } else { code + 1 }
+                let used = if run { 1 } else { count }
+                if pos + used > data.len() { return .None }
+                for i in 0..count {
+                    let pixels = data[if run { pos } else { pos + i }]
+                    for k in 0u8..8 {
+                        if col + k.to_u64() < w && (pixels & (0x80u8 >> k)) != 0 {
+                            out[row * w + col + k.to_u64()] |= bit
+                        }
+                    }
+                    col += 8
+                }
+                pos += used
+            }
+        }
+    }
+    if size != 0 && pos - start != size { return .None }
+    .Some(out)
+}
+
+/// The border of CME.DAT: 320x200 colour indices.
+pub fn decode_castle_border(cme_dat: [u8]) -> Option<Vec<u8>> {
+    decode_rows_w(cme_dat, 0, SCREEN_H, SCREEN_W)
+}
+
+/// Raw bit planes: `rows * wib` bytes give rows of `wib * 2` pixels, one quarter
+/// of each row per plane. Bytes 504 and rows 18 give the 1008x18 panorama.
+pub fn decode_planar_rows(data: [u8], offset: u64, rows: u64, wib: u64) -> Option<Vec<u8>> {
+    let w = wib * 2
+    let need = rows * wib
+    if offset + need > data.len() { return .None }
+    let out: Vec<u8> = Vec.filled<u8>(w * rows, 0)
+    // Each source bit lies in one plane's window, so one pass over the bytes is enough
+    // (the Rust version passes over them once per plane).
+    for i in 0..need {
+        let byte = data[offset + i]
+        let y = i / wib
+        for n in 0u64..8 {
+            let x = (i % wib) * 8 + 7 - n
+            let plane = (x / w).to_u8()
+            out[y * w + x % w] |= ((byte >> n.to_u8()) & 1) << plane
+        }
+    }
+    .Some(out)
+}
+
+/// The border as RGBA bytes: clear inside the view, opaque elsewhere.
+pub fn border_rgba(cme_dat: [u8]) -> Option<Vec<u8>> {
+    let .Some(idx) = decode_castle_border(cme_dat) else { return .None }
+    let out: Vec<u8> = Vec.filled<u8>(SCREEN_W * SCREEN_H * 4, 0)
+    for y in 0..SCREEN_H {
+        for x in 0..SCREEN_W {
+            let inside = x >= VIEW_RECT[0] && x < VIEW_RECT[2] && y >= VIEW_RECT[1] && y < VIEW_RECT[3]
+            if !inside {
+                let c = EGA_PALETTE[(idx[y * SCREEN_W + x] & 0x0F).to_u64()]
+                let o = (y * SCREEN_W + x) * 4
+                out[o] = (c >> 16).to_u8()
+                out[o + 1] = (c >> 8).to_u8()
+                out[o + 2] = c.to_u8()
+                out[o + 3] = 255
+            }
+        }
+    }
+    .Some(out)
+}
+
+test "a planar byte lands in the pixels of its plane" {
+    // wib 4: 8 pixels a row, one byte per plane.
+    let d: Vec<u8> = [0x80, 0x80, 0x01, 0xFF]
+    let .Some(px) = decode_planar_rows(d, 0, 1, 4) else { assert false; return }
+    let want: Vec<u8> = [11, 8, 8, 8, 8, 8, 8, 12]
+    assert px == want
+}
+
+test "an RLE row with a wrong size is refused" {
+    // 8 pixels wide, each plane one run of one byte... code 0 copies one byte.
+    let good: Vec<u8> = [0, 8, 0, 0x80, 0, 0x40, 0, 0x20, 0, 0x10]
+    let .Some(px) = decode_rows_w(good, 0, 1, 8) else { assert false; return }
+    let want: Vec<u8> = [1, 2, 4, 8, 0, 0, 0, 0]
+    assert px == want
+    let bad: Vec<u8> = [0, 9, 0, 0x80, 0, 0x40, 0, 0x20, 0, 0x10]
+    assert decode_rows_w(bad, 0, 1, 8).is_none()
+}

@@ -1,0 +1,165 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/unpack.rs: the EXEPACK unpacker (ScummVM
+// engines/freescape/unpack.cpp). `unpack_exe` rebuilds the executable image, so the
+// stream offsets of games/castle/dos.cpp (background 0x1C700, font 0x29696) apply.
+
+const DOS_SIGNATURE: u64 = 0x5A4D
+const EXEPACK_SIGNATURE: u64 = 0x4252
+const DOS_HEADER_SIZE: u64 = 28
+const EXEPACK_HEADER_SIZE: u64 = 18
+const CORRUPT_TEXT: str = "Packed file is corrupt"
+const FONT_OFFSET: u64 = 0x29696
+pub const BACKGROUND_OFFSET: u64 = 0x1C700
+
+/// Little-endian 16-bit word at `off`; traps past the end.
+pub fn word_at(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1].to_u64() << 8)
+}
+
+/// Decompresses the reversed payload (EXEPACK works backwards).
+priv fn unpack_payload(buf: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < buf.len() && buf[pos] == 0xFF { pos += 1 }
+    let more = true
+    while more {
+        if pos + 3 > buf.len() { return .None }
+        let opcode = buf[pos]
+        let count = buf[pos + 1].to_u64() * 0x100 + buf[pos + 2].to_u64()
+        pos += 3
+        if (opcode & 0xFE) == 0xB0 {
+            if pos >= buf.len() { return .None }
+            let fill = buf[pos]
+            pos += 1
+            for _ in 0..count { out.push(fill) }
+        } else if (opcode & 0xFE) == 0xB2 {
+            if pos + count > buf.len() { return .None }
+            out.push_bytes(buf[pos..pos + count])
+            pos += count
+        } else {
+            return .None
+        }
+        if (opcode & 1) == 1 || pos >= buf.len() { more = false }
+    }
+    if pos < buf.len() { out.push_bytes(buf[pos..buf.len()]) }
+    .Some(out)
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at + needle.len() <= hay.len() {
+        let n: u64 = 0
+        while n < needle.len() && hay[at + n] == needle[n] { n += 1 }
+        if n == needle.len() { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The relocation table: 16 segments, each a count and that many offsets.
+priv fn reloc_table(file: [u8], packer: u64, packer_size: u64) -> Option<Vec<u8>> {
+    let text: Vec<u8> = std.bytes.of_str(CORRUPT_TEXT)
+    let .Some(found) = find_bytes(file, text, packer) else { return .None }
+    let table_len = packer_size - (found - packer) + text.len()
+    let max_bytes = (table_len - 32) / 2 * 4
+    let out: Vec<u8> = []
+    let pos = found + text.len()
+    for segment in 0u64..16 {
+        let count = word_at(file, pos)
+        pos += 2
+        for _ in 0..count {
+            let lo = file[pos]
+            let hi = file[pos + 1]
+            pos += 2
+            if out.len() + 4 <= max_bytes {
+                out.push(lo)
+                out.push(hi)
+                push_word(mut out, segment * 0x1000)
+            } else {
+                // Rust leaves this segment at once, without reading its other entries.
+                break
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn push_word(mut out: Vec<u8>, v: u64) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+/// Unpacks a packed DOS EXE to the rebuilt image; `.None` if it is not an EXEPACK file.
+pub fn unpack_exe(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < DOS_HEADER_SIZE { return .None }
+    let last_page = word_at(file, 2)
+    let pages = word_at(file, 4)
+    let header_paras = word_at(file, 8)
+    let code_segment = word_at(file, 22)
+    if word_at(file, 0) != DOS_SIGNATURE || pages == 0 || last_page == 0 || header_paras % 2 != 0 {
+        return .None
+    }
+    let packer = (header_paras + code_segment) * 16
+    if packer + EXEPACK_HEADER_SIZE > file.len() { return .None }
+    let packer_size = word_at(file, packer + 6)
+    let signed = word_at(file, packer + 16) == EXEPACK_SIGNATURE || word_at(file, packer + 14) == EXEPACK_SIGNATURE
+    if !signed || packer_size == 0 { return .None }
+    let start = header_paras * 16
+    if packer <= start { return .None }
+
+    let packed: Vec<u8> = []
+    packed.push_bytes(file[start..packer])
+    packed.reverse()
+    let .Some(body) = unpack_payload(packed) else { return .None }
+    body.reverse()
+    let .Some(reloc) = reloc_table(file, packer, packer_size) else { return .None }
+
+    let header_size = DOS_HEADER_SIZE + reloc.len()
+    let paras = (((header_size / 16) & 0xFFFF) / 32 + 1) * 32
+    let padding = paras * 16 - header_size
+    let total = header_size + padding + body.len()
+    let out: Vec<u8> = Vec.with_capacity(total)
+    push_word(mut out, DOS_SIGNATURE)
+    push_word(mut out, total % 512)
+    push_word(mut out, total / 512 + 1)
+    push_word(mut out, reloc.len() / 4)
+    push_word(mut out, paras)
+    push_word(mut out, word_at(file, 10))
+    push_word(mut out, 0xFFFF)
+    push_word(mut out, word_at(file, packer + 10))
+    push_word(mut out, word_at(file, packer + 8))
+    push_word(mut out, 0)
+    push_word(mut out, word_at(file, packer))
+    push_word(mut out, word_at(file, packer + 2))
+    push_word(mut out, DOS_HEADER_SIZE)
+    push_word(mut out, 0)
+    out.push_bytes(reloc)
+    for _ in 0..padding { out.push(0) }
+    out.push_bytes(body)
+    .Some(out)
+}
+
+/// The DOS text font: 90 glyphs of 16x8 colour indices, index = character - 32.
+/// Takes the unpacked image, so that one unpacking serves font and background.
+pub fn font_glyphs(image: [u8]) -> Option<Vec<Vec<u8>>> {
+    let glyphs: Vec<Vec<u8>> = []
+    for i in 0u64..90 {
+        let .Some(glyph) = decode_planar_rows(image, FONT_OFFSET + i * 64, 8, 8) else { return .None }
+        glyphs.push(glyph)
+    }
+    .Some(glyphs)
+}
+
+test "a payload with a fill and a copy command unpacks" {
+    let packed: Vec<u8> = [0xFF, 0xB0, 0, 3, 7, 0xB3, 0, 2, 1, 2, 9]
+    let .Some(out) = unpack_payload(packed) else { assert false; return }
+    let want: Vec<u8> = [7, 7, 7, 1, 2, 9]
+    assert out == want
+}
+
+test "a file that is not an EXE is refused" {
+    let none: Vec<u8> = Vec.filled<u8>(100, 0)
+    assert unpack_exe(none).is_none()
+    assert unpack_exe([]).is_none()
+}

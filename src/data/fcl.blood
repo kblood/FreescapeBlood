@@ -1,0 +1,185 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/fcl.rs: the 8-bit FCL bytecode
+// (ScummVM freescape/language/8bitDetokeniser.cpp).
+
+@derive(Copy, Eq)
+pub enum Condition {
+    Collided
+    Timeout
+    Shot
+    Activated
+}
+
+/// The top two bits of an instruction's first byte.
+pub fn condition_of(b: u8) -> Condition {
+    match b >> 6 {
+        0 => .Collided
+        1 => .Timeout
+        2 => .Shot
+        _ => .Activated
+    }
+}
+
+pub fn Condition.name(c: Condition) -> str {
+    match c {
+        .Collided => "COLLIDED"
+        .Timeout => "TIMEOUT"
+        .Shot => "SHOT"
+        .Activated => "ACTIVATED"
+    }
+}
+
+const OPCODE_NAMES: [str; 49] = [
+    "NOP", "ADDVAR", "ADDVAR", "TOGVIS", "VIS", "INVIS", "TOGVIS", "VIS", "INVIS", "ADDVAR",
+    "SUBVAR", "VARNOTEQ", "SETBIT", "CLEARBIT", "BITNOTEQ", "SOUND", "DESTROY", "DESTROY", "GOTO", "ADDVAR",
+    "SETVAR", "SWAPJET", "UNKNOWN22", "UNKNOWN23", "UNKNOWN24", "SPFX", "REDRAW", "DELAY", "SYNCSND", "TOGGLEBIT",
+    "INVISQ", "INVISQ", "INVISQ", "INVISQ", "PRINT", "SCREEN", "SETFLAGS", "STARTANIM", "UNKNOWN38", "UNKNOWN39",
+    "UNKNOWN40", "LOOP", "AGAIN", "UNKNOWN43", "ELSE", "ENDIF", "IFGTEQ", "IFLTEQ", "EXECUTE"
+]
+
+/// Argument bytes per opcode (ScummVM argumentsRequiredByOpcode).
+const OPCODE_ARGS: [u8; 49] = [
+    0, 3, 1, 1, 1, 1, 2, 2, 2, 1,
+    1, 2, 1, 1, 2, 1, 1, 2, 2, 1,
+    2, 0, 0, 0, 1, 1, 0, 1, 1, 1,
+    1, 1, 2, 2, 1, 1, 1, 1, 0, 0,
+    0, 1, 0, 0, 0, 0, 2, 2, 1
+]
+
+@derive(Copy)
+pub struct FclInstruction {
+    pub condition: Condition
+    pub opcode: u8
+    pub source: u8 = 0
+    pub destination: i32 = 0
+    pub additional: u8 = 0
+}
+
+/// The name of the opcode. It is looked up, not stored in each instruction as in Rust.
+pub fn FclInstruction.token(i: FclInstruction) -> str { OPCODE_NAMES[i.opcode.to_u64()] }
+
+priv fn signed(b: u8) -> i32 { b.to_i8().to_i32() }
+
+/// Parses bytecode; an unknown opcode or a cut-off instruction ends it.
+pub fn parse_fcl(bytes: [u8]) -> Vec<FclInstruction> {
+    let out: Vec<FclInstruction> = []
+    let p: u64 = 0
+    while p < bytes.len() {
+        let op = bytes[p] & 0x3F
+        let i = FclInstruction { condition: condition_of(bytes[p]), opcode: op }
+        p += 1
+        if op > 48 { break }
+        let n = OPCODE_ARGS[op.to_u64()].to_u64()
+        if p + n > bytes.len() { break }
+        if n >= 1 { i.source = bytes[p] }
+        if n >= 2 { i.destination = bytes[p + 1].to_i32() }
+        match op {
+            1 => {
+                // Score, variable 61: a 24-bit value without sign.
+                i.source = 61
+                i.destination = bytes[p].to_i32() | (bytes[p + 1].to_i32() << 8) | (bytes[p + 2].to_i32() << 16)
+            }
+            2 => {
+                i.source = 62
+                i.destination = signed(bytes[p])
+            }
+            19 => {
+                // Castle Master keeps the shield in variable 29.
+                i.source = 29
+                i.destination = signed(bytes[p])
+            }
+            9 | 10 => { i.destination = 1 }
+            11 | 14 => { i.destination = signed(bytes[p + 1]) }
+            // 28: the mark of a synchronous sound. 30 and 32: ask for invisible.
+            28 | 30 | 32 => { i.additional = 1 }
+            25 => {
+                i.source = bytes[p] >> 4
+                i.destination = (bytes[p] & 0x0F).to_i32()
+            }
+            _ => {}
+        }
+        p += n
+        out.push(i)
+    }
+    out
+}
+
+/// A table of [count] then count x [length, bytes], used by areas and by the whole game.
+priv fn condition_table(db: [u8], base: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if base >= db.len() { return out }
+    let p = base + 1
+    for _ in 0..db[base].to_u64() {
+        if p >= db.len() { break }
+        let len = db[p].to_u64()
+        p += 1
+        if len > 0 && p + len <= db.len() {
+            out.push(bytes_of(db, p, p + len))
+            p += len
+        }
+    }
+    out
+}
+
+/// The game's own conditions (global_fcl.rs); the word at 0x48 tells where they are.
+pub fn parse_global_conditions(db: [u8]) -> Vec<Vec<u8>> {
+    if db.len() < 0x4A || word_at(db, 0x48) == 0 { return [] }
+    condition_table(db, word_at(db, 0x48))
+}
+
+/// The conditions of one area, at its header plus c_ptr.
+pub fn parse_area_conditions(db: [u8], area_offset: u64, c_ptr: u64) -> Vec<Vec<u8>> {
+    condition_table(db, area_offset + c_ptr)
+}
+
+test "a shot GOTO has two arguments" {
+    let ins = parse_fcl([0x92, 5, 26])
+    assert ins.len() == 1
+    assert ins[0].token() == "GOTO"
+    assert ins[0].condition == Condition.Shot
+    assert ins[0].source == 5
+    assert ins[0].destination == 26
+}
+
+test "score takes three bytes and energy is signed" {
+    let ins = parse_fcl([0x01, 0xFF, 0xFF, 0xFF, 0x02, 250])
+    assert ins.len() == 2
+    assert ins[0].source == 61
+    assert ins[0].destination == 16777215
+    assert ins[1].destination == -6
+}
+
+test "cut-off and unknown instructions end the program" {
+    assert parse_fcl([]).is_empty()
+    assert parse_fcl([0x12, 5]).is_empty()
+    assert parse_fcl([0x00, 49, 0x00]).len() == 1
+}
+
+test "the condition bits name the trigger" {
+    assert condition_of(0x00) == Condition.Collided
+    assert condition_of(0x40) == Condition.Timeout
+    assert condition_of(0x80) == Condition.Shot
+    assert condition_of(0xC0) == Condition.Activated
+}
+
+test "global conditions are found through the word at 0x48" {
+    let db: Vec<u8> = Vec.filled<u8>(0x60, 0)
+    assert parse_global_conditions(db).is_empty()
+    db[0x48] = 0x50
+    db[0x50] = 2
+    db[0x51] = 3
+    db[0x53] = 0x12
+    db[0x54] = 5
+    db[0x55] = 2
+    db[0x56] = 0x81
+    db[0x57] = 0x0A
+    let blocks = parse_global_conditions(db)
+    assert blocks.len() == 2
+    let first: Vec<u8> = [0x00, 0x12, 0x05]
+    let second: Vec<u8> = [0x81, 0x0A]
+    assert blocks[0] == first
+    assert blocks[1] == second
+    db[0x49] = 1
+    assert parse_global_conditions(db).is_empty()
+}

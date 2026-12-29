@@ -1,0 +1,223 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/objects.rs: the objects of one area.
+// Types: 0 entrance, 1 cube, 2 sensor, 3 rectangle, 4..9 pyramids (E W U D N S),
+// 10 line, 11..14 polygons of 3..6 corners, 15 group.
+
+/// One animation step of a group: 0x80/0xFF rewind, 0x01 condition, else a move.
+pub struct GroupOp {
+    pub opcode: u8
+    pub position: [u8; 3] = [0, 0, 0]
+    pub condition: Vec<u8> = []
+}
+
+/// Positions and sizes are raw file units; see `world_coord`.
+pub struct FObject {
+    pub obj_type: u8
+    /// 0x20 destroyed, 0x40 invisible now, 0x80 invisible at the start.
+    pub flags: u8 = 0
+    pub id: u8
+    pub pos: [u8; 3] = [0, 0, 0]
+    pub size: [u8; 3] = [0, 0, 0]
+    pub colors: Vec<u8> = []
+    pub ordinates: Vec<u8> = []
+    pub child_ids: Vec<u8> = []
+    pub offset1: [i32; 3] = [0, 0, 0]
+    pub offset2: [i32; 3] = [0, 0, 0]
+    pub group_ops: Vec<GroupOp> = []
+    pub fcl_bytes: Vec<u8> = []
+}
+
+pub fn FObject.initially_invisible(o: FObject) -> bool { (o.flags & 0x80) != 0 }
+
+/// raw * 32 / max(1, scale), as in the JS reference.
+pub fn world_coord(raw: u8, scale: u8) -> f64 {
+    let s: u8 = if scale == 0 { 1 } else { scale }
+    raw.to_f64() * (32.0 / s.to_f64())
+}
+
+priv fn colour_count(t: u8) -> u64 {
+    if t == 1 || (t >= 4 && t <= 9) { 6 }
+    else if t == 3 || (t >= 10 && t <= 14) { 2 }
+    else { 0 }
+}
+
+priv fn ordinate_count(t: u8) -> u64 {
+    if t >= 4 && t <= 9 { 4 }
+    else if t >= 10 && t <= 14 { 3 * (t.to_u64() - 8) }
+    else { 0 }
+}
+
+/// The JS sign rule: 128 is -127 and 255 is 0. Not two's complement; kept for parity.
+priv fn js_signed(v: u8) -> i32 {
+    if v > 127 { v.to_i32() - 255 } else { v.to_i32() }
+}
+
+priv fn js_signed3(db: [u8], p: u64) -> [i32; 3] {
+    [js_signed(db[p]), js_signed(db[p + 1]), js_signed(db[p + 2])]
+}
+
+priv fn bytes3(db: [u8], p: u64) -> [u8; 3] { [db[p], db[p + 1], db[p + 2]] }
+
+priv fn bytes_of(db: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    out.push_bytes(db[from..to])
+    out
+}
+
+/// The animation steps of a group in db[p..end]. A cut-off last step is dropped.
+priv fn parse_group_ops(db: [u8], from: u64, end: u64) -> Vec<GroupOp> {
+    let ops: Vec<GroupOp> = []
+    let p = from
+    while p < end {
+        let opcode = db[p]
+        p += 1
+        if opcode == 0x80 || opcode == 0xFF {
+            ops.push(GroupOp { opcode: opcode })
+        } else if opcode == 0x01 && p < end {
+            let stop = p + 1 + db[p].to_u64()
+            if stop > end { stop = end }
+            ops.push(GroupOp { opcode: opcode, condition: bytes_of(db, p + 1, stop) })
+            p = stop
+        } else if p + 3 <= end {
+            ops.push(GroupOp { opcode: opcode, position: bytes3(db, p) })
+            p += 3
+        } else {
+            p = end
+        }
+    }
+    ops
+}
+
+/// All objects of one area; `.None` if its header lies past the end.
+pub fn parse_area_objects(db: [u8], area_offset: u64, object_count: u8) -> Option<Vec<FObject>> {
+    let ap = area_offset + 15
+    if ap > db.len() { return .None }
+    let objects: Vec<FObject> = []
+    for _ in 0..object_count.to_u64() {
+        if ap + 9 > db.len() { break }
+        let t = db[ap] & 0x1F
+        let o = FObject { obj_type: t, flags: db[ap] & 0xE0, id: db[ap + 7], pos: bytes3(db, ap + 1), size: bytes3(db, ap + 4) }
+        let object_size = db[ap + 8].to_u64()
+        let p = ap + 9
+        let end = if object_size > 9 { ap + object_size } else { p }
+        if end > db.len() { end = db.len() }
+        ap = end
+
+        if t == 15 {
+            for k in 0u64..3 {
+                if o.pos[k] != 0 && o.pos[k] != 0xFF { o.child_ids.push(o.pos[k]) }
+                o.offset1[k] = js_signed(o.size[k])
+            }
+            if p + 3 <= end {
+                o.offset2 = js_signed3(db, p)
+                p += 3
+            }
+            // Not FCL: these bytes are animation steps.
+            o.group_ops = parse_group_ops(db, p, end)
+            objects.push(o)
+            continue
+        }
+
+        let colours = colour_count(t)
+        if colours > 0 && p < end {
+            let packed = (colours + 1) / 2
+            if packed > end - p { packed = end - p }
+            for b in 0..packed {
+                o.colors.push(db[p + b] & 0x0F)
+                if o.colors.len() < colours { o.colors.push(db[p + b] >> 4) }
+            }
+            // ScummVM repeats the last colour.
+            let last = o.colors[o.colors.len() - 1]
+            for _ in o.colors.len()..colours { o.colors.push(last) }
+            p += packed
+        }
+        let ords = ordinate_count(t)
+        if ords > 0 && p + ords <= end {
+            o.ordinates = bytes_of(db, p, p + ords)
+            p += ords
+        }
+        o.fcl_bytes = bytes_of(db, p, end)
+        objects.push(o)
+    }
+    .Some(objects)
+}
+
+/// Global objects that every Castle Master area imports (castle.cpp:952).
+pub const FORCED_GLOBAL_IDS: [u8; 5] = [227, 228, 229, 242, 139]
+
+/// Place of the first object with this id.
+pub fn find_object(objects: Vec<FObject>, id: u8) -> Option<u64> {
+    for i in 0..objects.len() {
+        if objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The import list in an area's entrance 255, zeros dropped.
+pub fn global_structure_ids(objects: Vec<FObject>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for o in objects {
+        if o.obj_type == 0 && o.id == 255 {
+            for v in o.pos { if v != 0 { out.push(v) } }
+            for v in o.size { if v != 0 { out.push(v) } }
+            for v in o.fcl_bytes { if v != 0 { out.push(v) } }
+            break
+        }
+    }
+    out
+}
+
+/// The area's objects plus the listed and forced global ones it does not have.
+pub fn merge_global_objects(local: Vec<FObject>, pool: Vec<FObject>, struct_ids: Vec<u8>) -> Vec<FObject> {
+    let result = local.clone()
+    for id in struct_ids { add_from_pool(mut result, pool, id) }
+    for id in FORCED_GLOBAL_IDS { add_from_pool(mut result, pool, id) }
+    result
+}
+
+/// Copies the pool's object `id` in, unless the list has that id already.
+pub fn add_from_pool(mut objects: Vec<FObject>, pool: Vec<FObject>, id: u8) {
+    if find_object(objects, id).is_some() { return }
+    if find_object(pool, id) is .Some(i) { objects.push(pool[i].clone()) }
+}
+
+test "js sign rule keeps its odd values" {
+    assert js_signed(127) == 127
+    assert js_signed(128) == -127
+    assert js_signed(255) == 0
+}
+
+test "world coordinates divide by the scale and treat 0 as 1" {
+    assert world_coord(26, 1) == 832.0
+    assert world_coord(26, 2) == 416.0
+    assert world_coord(26, 0) == 832.0
+}
+
+test "colour and ordinate counts follow the type" {
+    assert colour_count(1) == 6
+    assert colour_count(6) == 6
+    assert colour_count(3) == 2
+    assert colour_count(10) == 2
+    assert colour_count(0) == 0
+    assert colour_count(15) == 0
+    assert ordinate_count(10) == 6
+    assert ordinate_count(14) == 18
+}
+
+test "the global import list drops zeros" {
+    let blob = FObject { obj_type: 0, id: 255, pos: [200, 201, 0], size: [202, 0, 203], fcl_bytes: [204, 0, 0] }
+    let objects: Vec<FObject> = [FObject { obj_type: 1, id: 5 }, blob]
+    let want: Vec<u8> = [200, 201, 202, 203, 204]
+    assert global_structure_ids(objects) == want
+}
+
+test "merging adds listed and forced objects once" {
+    let local: Vec<FObject> = [FObject { obj_type: 1, id: 5 }, FObject { obj_type: 3, id: 200 }]
+    let pool: Vec<FObject> = [FObject { obj_type: 1, id: 200 }, FObject { obj_type: 3, id: 201 }, FObject { obj_type: 1, id: 227 }]
+    let merged = merge_global_objects(local, pool, [200, 201])
+    let ids: Vec<u8> = []
+    for o in merged { ids.push(o.id) }
+    let want: Vec<u8> = [5, 200, 201, 227]
+    assert ids == want
+}

@@ -1,0 +1,136 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/dos_db.rs: the Castle Master DOS database (CMEDF).
+
+const AREA_INDEX: u64 = 0xC8
+const COLOR_MAP: u64 = 0x0A
+pub const XOR_SEED: u64 = 24
+
+/// Rolling XOR: the seed grows by one a byte; bytes 0 and 1 are left alone.
+pub fn rolling_xor_decrypt(data: [u8], seed_start: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push(if i > 1 { data[i] ^ (seed_start + i).to_u8() } else { data[i] })
+    }
+    out
+}
+
+@derive(Copy)
+pub struct AreaHeader {
+    pub offset: u64
+    pub flags: u8
+    pub object_count: u8
+    pub area_id: u8
+    /// Offset of the area's condition table, from the header.
+    pub c_ptr: u64
+    pub scale: u8
+    pub usual_bg: u8
+    pub under_fire_bg: u8
+    pub paper: u8
+    pub ink: u8
+    pub name_index: u8
+    pub extra_colors: [u8; 4]
+}
+
+pub fn AreaHeader.sky_color(a: AreaHeader) -> u8 { a.flags & 0x0F }
+
+/// The high nibble; 0 means 255, as in ScummVM.
+pub fn AreaHeader.ground_color(a: AreaHeader) -> u8 {
+    let g = a.flags >> 4
+    if g == 0 { 255 } else { g }
+}
+
+pub struct CastleDb {
+    pub number_of_areas: u8
+    pub start_area: u8
+    pub start_entrance: u8
+    /// 15 entries of 4 bytes.
+    pub color_map: Vec<[u8; 4]>
+    pub areas: Vec<AreaHeader>
+}
+
+pub fn CastleDb.area(db: CastleDb, id: u8) -> Option<AreaHeader> {
+    for a in db.areas {
+        if a.area_id == id { return .Some(a) }
+    }
+    .None
+}
+
+/// Parses the decrypted database; `.None` if it is too small.
+pub fn parse_dos_db(data: [u8]) -> Option<CastleDb> {
+    if data.len() < AREA_INDEX { return .None }
+    let color_map: Vec<[u8; 4]> = []
+    for i in 0u64..15 {
+        let b = COLOR_MAP + i * 4
+        color_map.push([data[b], data[b + 1], data[b + 2], data[b + 3]])
+    }
+    let areas: Vec<AreaHeader> = []
+    for i in 0..data[0].to_u64() {
+        let at = AREA_INDEX + i * 2
+        if at + 2 > data.len() { break }
+        let p = word_at(data, at)
+        // Rust checks for 12 bytes and then reads 15; the 15 are checked here.
+        if p == 0 || p + 15 > data.len() { continue }
+        areas.push(AreaHeader {
+            offset: p
+            flags: data[p]
+            object_count: data[p + 1]
+            area_id: data[p + 2]
+            c_ptr: word_at(data, p + 3)
+            scale: data[p + 5]
+            usual_bg: data[p + 6]
+            under_fire_bg: data[p + 7]
+            paper: data[p + 8]
+            ink: data[p + 9]
+            name_index: data[p + 10]
+            extra_colors: [data[p + 11], data[p + 12], data[p + 13], data[p + 14]]
+        })
+    }
+    .Some(CastleDb {
+        number_of_areas: data[0]
+        start_area: data[3]
+        start_entrance: data[4]
+        color_map: color_map
+        areas: areas
+    })
+}
+
+/// Maps a colour index through the database's EGA map.
+pub fn map_ega_color(color_map: Vec<[u8; 4]>, idx: u8) -> u8 {
+    if idx == 0 { return 0 }
+    if color_map.is_empty() { return idx & 0x0F }
+    let e = color_map[((idx - 1) & 0x0F).to_u64()]
+    let color: u8 = 0
+    for plane in 0u64..4 {
+        if e[plane] == 0xFF { color |= 1u8 << plane.to_u8() }
+    }
+    color
+}
+
+test "rolling xor leaves two bytes and counts the seed from the start" {
+    let d: Vec<u8> = [0x41, 0x42, 0x43, 0x44]
+    let want: Vec<u8> = [0x41, 0x42, 0x59, 0x5F]
+    assert rolling_xor_decrypt(d, XOR_SEED) == want
+}
+
+test "an empty database has no areas and a short one is refused" {
+    let d: Vec<u8> = Vec.filled<u8>(0xCC, 0)
+    let .Some(db) = parse_dos_db(d) else { assert false; return }
+    assert db.areas.len() == 0
+    assert db.color_map.len() == 15
+    let short: Vec<u8> = Vec.filled<u8>(0xC7, 0)
+    assert parse_dos_db(short).is_none()
+}
+
+test "area flags give sky and ground" {
+    let d: Vec<u8> = Vec.filled<u8>(0xE0, 0)
+    d[0] = 1
+    d[0xC8] = 0xCA
+    d[0xCA] = 0x31
+    let .Some(db) = parse_dos_db(d) else { assert false; return }
+    assert db.areas[0].sky_color() == 1
+    assert db.areas[0].ground_color() == 3
+    d[0xCA] = 0x05
+    let .Some(db2) = parse_dos_db(d) else { assert false; return }
+    assert db2.areas[0].ground_color() == 255
+}

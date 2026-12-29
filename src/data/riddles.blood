@@ -1,0 +1,99 @@
+namespace freescape.data
+
+// Port of crates/freescape-data/src/riddles.rs (ScummVM CastleEngine::loadRiddles).
+
+pub struct RiddleLine {
+    pub dx: i32
+    pub dy: i32
+    pub text: str
+}
+
+pub struct Riddle {
+    pub x: i32
+    pub y: i32
+    pub lines: Vec<RiddleLine>
+}
+
+const RIDDLE_OFFSET: u64 = 0xA80
+const RIDDLE_COUNT: u64 = 22
+const MAX_LINE: u8 = 28
+const RIDDLE_MESSAGE: u8 = 129
+
+/// The riddles of a decrypted language file: 22 origins, then the lines of each.
+pub fn parse_castle_riddles(dec: [u8]) -> Vec<Riddle> fails { std.Malformed } {
+    let out: Vec<Riddle> = []
+    let pos = RIDDLE_OFFSET + RIDDLE_COUNT * 2
+    if pos > dec.len() { return out }
+    for r in 0..RIDDLE_COUNT {
+        if pos >= dec.len() { break }
+        let lines: Vec<RiddleLine> = []
+        let count = dec[pos].to_u64()
+        pos += 1
+        for _ in 0..count {
+            if pos + 2 >= dec.len() { break }
+            let dx = signed(dec[pos])
+            let dy = signed(dec[pos + 1])
+            let size = dec[pos + 2]
+            pos += 3
+            if size == 255 {
+                lines.push(RiddleLine { dx: dx, dy: dy, text: "*******************" })
+                continue
+            }
+            if size == 0 || size > MAX_LINE { break }
+            // One unused byte, then the text; a byte over 0x7F belongs to what follows.
+            pos += 1
+            let text = std.bytes.Bytes.new()
+            let left = size
+            while left > 0 && pos < dec.len() && dec[pos] <= 0x7F {
+                if dec[pos] != 0 { text.push_byte(dec[pos]) }
+                pos += 1
+                left -= 1
+            }
+            lines.push(RiddleLine { dx: dx, dy: dy, text: text.to_str()? })
+        }
+        let at = RIDDLE_OFFSET + r * 2
+        out.push(Riddle { x: signed(dec[at]), y: signed(dec[at + 1]), lines: lines })
+    }
+    out
+}
+
+/// What a PRINT number shows: a message, or a riddle by its place in the list.
+@derive(Copy, Eq)
+pub enum PrintTarget {
+    Message(u8)
+    Riddle(u64)
+}
+
+/// Numbers from 129 are riddles; one past the last riddle is `.None`.
+pub fn resolve_print(msg: u8, riddle_count: u64) -> Option<PrintTarget> {
+    if msg < RIDDLE_MESSAGE { return .Some(.Message(msg)) }
+    let i = (msg - RIDDLE_MESSAGE).to_u64()
+    if i < riddle_count { .Some(.Riddle(i)) } else { .None }
+}
+
+test "a short language file has no riddles" {
+    let d: Vec<u8> = Vec.filled<u8>(100, 0)
+    assert parse_castle_riddles(d)?.is_empty()
+}
+
+test "filler lines, zero bytes and the end mark of a riddle" {
+    let d: Vec<u8> = Vec.filled<u8>(RIDDLE_OFFSET + RIDDLE_COUNT * 2, 0)
+    d.push_bytes([3, 1, 2, 255, 3, 4, 5, 99, 'H', 'I', 0, 0, 0, 7, 7, 0])
+    for _ in 0u64..26 { d.push(0) }
+    let r = parse_castle_riddles(d)?
+    assert r.len() == 22
+    assert r[0].lines.len() == 2
+    assert r[0].lines[0].text.len() == 19
+    assert r[0].lines[1].text == "HI"
+    assert r[0].lines[1].dx == 3
+    assert r[1].lines.is_empty()
+}
+
+test "PRINT numbers from 129 are riddles" {
+    let .Some(m) = resolve_print(128, 22) else { assert false; return }
+    assert m == PrintTarget.Message(128)
+    let .Some(r) = resolve_print(150, 22) else { assert false; return }
+    assert r == PrintTarget.Riddle(21)
+    assert resolve_print(151, 22).is_none()
+    assert resolve_print(200, 0).is_none()
+}

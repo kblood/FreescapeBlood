@@ -1,0 +1,124 @@
+namespace freescape.data
+
+// Port of connections.rs, apertures.rs and ghosts.rs: what an area's objects mean together.
+// parse_connection_blob is not ported: Castle Master has no such data.
+
+/// Touching `object_id` leads to an entrance of another area.
+@derive(Copy, Eq)
+pub struct ObjectConnection {
+    pub object_id: u8
+    pub target_area: u8
+    pub target_entrance: u8
+}
+
+/// The first COLLIDED GOTO of every solid object (types 1 to 14).
+pub fn object_connections(objects: Vec<FObject>) -> Vec<ObjectConnection> {
+    let out: Vec<ObjectConnection> = []
+    for o in objects {
+        if o.obj_type == 0 || o.obj_type == 15 { continue }
+        for i in parse_fcl(o.fcl_bytes) {
+            if i.opcode == 18 && i.condition == Condition.Collided {
+                out.push(ObjectConnection { object_id: o.id, target_area: i.source, target_entrance: i.destination.to_u8() })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// An opening: a solid object whose every face is black (0 is clear, 1 is #000000).
+pub fn is_aperture(o: FObject) -> bool {
+    if o.obj_type < 1 || o.obj_type > 14 || o.colors.is_empty() { return false }
+    for c in o.colors {
+        if c > 1 { return false }
+    }
+    true
+}
+
+pub fn area_apertures(objects: Vec<FObject>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for o in objects {
+        if is_aperture(o) { out.push(o.id) }
+    }
+    out
+}
+
+/// The ghost groups a sensor calls in from the global area.
+pub fn ghost_groups(sensor: u8) -> Vec<u8> {
+    match sensor {
+        125 => [195, 212]
+        126 => [191]
+        127 => [182]
+        _ => []
+    }
+}
+
+pub fn has_mapped_sensor(objects: Vec<FObject>) -> bool {
+    for o in objects {
+        if o.obj_type == 2 && !ghost_groups(o.id).is_empty() { return true }
+    }
+    false
+}
+
+priv fn find_group(objects: Vec<FObject>, id: u8) -> Option<u64> {
+    for i in 0..objects.len() {
+        if objects[i].obj_type == 15 && objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Copies the ghosts that the area's sensors want, with their parts, from area 255.
+/// Do this before colliders and targets are made.
+pub fn import_ghost_groups(mut objects: Vec<FObject>, pool: Vec<FObject>) {
+    let wanted: Vec<u8> = []
+    for o in objects {
+        if o.obj_type == 2 {
+            for g in ghost_groups(o.id) {
+                if !wanted.contains(g) { wanted.push(g) }
+            }
+        }
+    }
+    for id in wanted {
+        if find_group(objects, id).is_some() { continue }
+        if find_group(pool, id) is .Some(at) {
+            objects.push(pool[at].clone())
+            for child in pool[at].child_ids { add_from_pool(mut objects, pool, child) }
+        }
+    }
+}
+
+test "only the first touched GOTO of a solid object is a connection" {
+    let objects: Vec<FObject> = [
+        FObject { obj_type: 1, id: 4, fcl_bytes: [18, 26, 3, 18, 9, 9] },
+        FObject { obj_type: 1, id: 5 },
+        FObject { obj_type: 1, id: 6, fcl_bytes: [0x92, 9, 1] },
+        FObject { obj_type: 0, id: 8, fcl_bytes: [18, 9, 1] },
+        FObject { obj_type: 1, id: 7, fcl_bytes: [18, 40, 2] }
+    ]
+    let c = object_connections(objects)
+    assert c.len() == 2
+    assert c[0] == ObjectConnection { object_id: 4, target_area: 26, target_entrance: 3 }
+    assert c[1] == ObjectConnection { object_id: 7, target_area: 40, target_entrance: 2 }
+}
+
+test "black solids are openings and masonry is not" {
+    assert is_aperture(FObject { obj_type: 3, id: 1, colors: [1, 0] })
+    assert is_aperture(FObject { obj_type: 13, id: 1, colors: [1, 1] })
+    assert !is_aperture(FObject { obj_type: 3, id: 1, colors: [1, 5] })
+    assert !is_aperture(FObject { obj_type: 2, id: 1 })
+    assert !is_aperture(FObject { obj_type: 15, id: 1, colors: [0] })
+}
+
+test "ghost import brings the group and its parts once" {
+    let area: Vec<FObject> = [FObject { obj_type: 2, id: 126 }, FObject { obj_type: 1, id: 188 }]
+    let pool: Vec<FObject> = [
+        FObject { obj_type: 15, id: 191, child_ids: [188, 189] },
+        FObject { obj_type: 1, id: 188 },
+        FObject { obj_type: 1, id: 189 }
+    ]
+    assert has_mapped_sensor(area)
+    import_ghost_groups(mut area, pool)
+    assert area.len() == 4
+    import_ghost_groups(mut area, pool)
+    assert area.len() == 4
+}
