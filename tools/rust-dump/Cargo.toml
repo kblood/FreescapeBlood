@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 glam = "=0.33.12"
-freescape-data = { path = "../../../FreescapeBevy/crates/freescape-data" }
+freescape-data = { path = "../../target/bevy/crates/freescape-data" }
 
 [profile.release]
 overflow-checks = true

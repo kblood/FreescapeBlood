@@ -23,10 +23,11 @@ release), left button: shoot, F: use, C: crawl, R: restart when the game has end
 | `"$BLOOD" build --release freescape.tools.audit.main -o target/audit.exe` | headless checks of the game's data; `target/audit.exe DATA_DIR` |
 | `target/freescape.exe DATA_DIR --hidden --no-intro --area 2:54 --frames 60 --shot x.bmp` | a picture without a window |
 
-`parity.sh` needs Rust and FreescapeBevy in the folder beside this one.
+`parity.sh` needs Rust and a clone of FreescapeBevy in the folder beside this one. It compares with the commit named in
+the script (`BEVY`); after a change of the rules there, port it and move the commit.
 
 ## Layout
 `src/data` file formats and the FCL virtual machine, `src/engine` geometry, collision and the rules of the game,
 `src/app` the program and the flat picture on top, `src/host` + `native` window, Direct3D and sound in C, `src/tools`
 the checking programs. [docs/LANES.md](docs/LANES.md) maps the Rust code to the Blood code and lists where the port
-differs on purpose. Status: [GOAL.md](GOAL.md).
+differs. Status: [GOAL.md](GOAL.md).

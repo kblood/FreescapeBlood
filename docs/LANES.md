@@ -1,7 +1,7 @@
 # Porting in lanes
 
 The port was made by nine lanes in parallel on 2026-12-29; they are done. This file stays for the mapping
-between the two code bases and the deliberate differences. The briefs are in `docs/lanes/`.
+between the two code bases and what differs. The briefs are in `docs/lanes/`.
 
 Reference: `R` = `C:/Modding/CastleMaster/FreescapeBevy/crates/freescape-engine/src/main.rs` (READ ONLY;
 never write in FreescapeBevy).
@@ -58,12 +58,7 @@ Game data (READ ONLY, never in git): `D` = `C:/Modding/CastleMaster/FreescapeBev
 | `needs_rebuild`, `area_data` | `p.changed`, `g.level(id)` |
 | `game_over` / `game_won` | `p.ending` |
 
-## Deliberate differences
-1. Ghosts move: the original steps groups from `area_geo`, which lacks the ghosts imported from area 255.
-   The port uses `p.level.scenery`, which has them.
-2. Crawling lowers the eye: the original's `EYE_CRAWL` 2.0 is above the standing eye. Here the eye is
-   `(1.0 if crawling else 2.0) - 0.5 / scale` above the feet, and changing stance moves `pos[1]` by 1.0 at once.
-3. A restart is a new `Play`: groups and colour remaps start over too, and all areas are known.
-4. After a GOTO the crush check is skipped in that step (the original tests the old area's boxes at the new place).
-5. Cube faces are wound the same way all round.
-6. The mountain picture comes from CME.EXE itself; the original reads a copy, BG_RAW.bin.
+## Differences
+The rules are the same: what the port did better was fixed in FreescapeBevy on 2026-12-29. What differs:
+1. A restart is a new `Play`, and every area is known from the start, without a cache.
+2. The mountain picture comes from CME.EXE itself; the original reads a copy, BG_RAW.bin.

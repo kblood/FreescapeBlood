@@ -9,13 +9,13 @@ use std::fmt::Write;
 mod engine;
 mod play;
 #[allow(dead_code, unused_mut)]
-#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/geom.rs"]
+#[path = "../../../target/bevy/crates/freescape-engine/src/geom.rs"]
 mod geom;
 #[allow(dead_code, unused_mut)]
-#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/palette.rs"]
+#[path = "../../../target/bevy/crates/freescape-engine/src/palette.rs"]
 mod palette;
 #[allow(dead_code, unused_mut)]
-#[path = "../../../../FreescapeBevy/crates/freescape-engine/src/raster.rs"]
+#[path = "../../../target/bevy/crates/freescape-engine/src/raster.rs"]
 mod raster;
 
 struct World {

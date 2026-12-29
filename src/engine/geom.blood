@@ -65,11 +65,8 @@ priv fn cube(mut out: Vec<Tri>, o: freescape.data.FObject, scale: u8) {
     quad(mut out, [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], o.colors[1], true)
     quad(mut out, [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0], o.colors[2], true)
     quad(mut out, [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], o.colors[3], true)
-    // FreescapeBevy winds these two the other way, so it cannot cull backs. Not kept.
-    let first = out.len()
-    quad(mut out, [x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1], o.colors[4], true)
-    quad(mut out, [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], o.colors[5], true)
-    for i in first..out.len() { out[i].turn() }
+    quad(mut out, [x0, y1, z1], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], o.colors[4], true)
+    quad(mut out, [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], o.colors[5], true)
 }
 
 /// A coordinate of a polygon or pyramid; 0 where the file has none.

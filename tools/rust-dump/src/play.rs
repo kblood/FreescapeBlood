@@ -66,12 +66,6 @@ mod original {
         c.push([o.x, o.y, o.z, d.x, d.y, d.z, dist]);
     }
 
-    struct AreaGeo { scale: u8, objects: Vec<FObject> }
-    fn area_geo(gs: &GameState, gd: &GameData, area_id: u8) -> Result<AreaGeo, String> {
-        let ad = gs.areas.get(&area_id).ok_or("area")?;
-        Ok(AreaGeo { scale: area_scale(gd, area_id), objects: ad.render_objects.clone() })
-    }
-
     /// A new game, as after a restart.
     pub fn start(gd: &GameData) -> (GameState, Player) {
         let mut gs = GameState {

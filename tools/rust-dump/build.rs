@@ -1,4 +1,4 @@
-//! Copies the named items out of FreescapeBevy's main.rs, so that the comparison runs the
+//! Copies the named items out of FreescapeBevy's main.rs (target/bevy, see parity.sh), so that the comparison runs the
 //! original functions and not a transcript of them.
 
 const LEVEL: [&str; 24] = [
@@ -11,8 +11,8 @@ const LEVEL: [&str; 24] = [
     "fn merge_globals",
 ];
 
-const PLAY: [&str; 50] = [
-    "const SPEED", "const CRAWL_SPEED_FRAC", "const CRAWL_HEIGHT", "const SENS", "const TIMEOUT_PERIOD",
+const PLAY: [&str; 52] = [
+    "const SPEED", "const CRAWL_SPEED_FRAC", "const CRAWL_HEIGHT", "const CRAWL_DROP", "const SENS", "const TIMEOUT_PERIOD",
     "const SHOT_RANGE", "const TRACER_LIFE", "const CINEMATIC_STEP_SECS", "const GROUP_STEP_SECS",
     "const CASTLE_VAR_KEY_COUNT", "const CASTLE_VAR_LAST_KEY", "const CASTLE_VAR_SPIRITS_DESTROYED",
     "const CASTLE_SPIRITS_TO_KILL", "const CASTLE_SPIRITS_METER_MAX", "const CASTLE_COUNTDOWN_INIT",
@@ -20,7 +20,7 @@ const PLAY: [&str; 50] = [
     "struct GameState", "struct CinematicState", "struct GroupAnim", "struct EngineView", "struct Player",
     "impl AreaView for EngineView", "impl AreaData",
     "fn visible_colliders", "fn shift_shot_targets", "fn inside_volumes",
-    "fn resolve_message", "fn run_stream", "fn run_area_and_global", "fn crushed_by_groups", "fn restart_game",
+    "fn resolve_message", "fn run_stream", "fn run_area_and_global", "fn crushed_by_groups", "fn load_all_areas", "fn restart_game",
     "fn file_origin", "fn resolved_kids", "fn assemble_group", "fn step_group", "fn init_group_anims",
     "fn step_area_groups", "fn group_delta_map", "fn shift_aabbs", "fn sensor_tick", "fn set_hud",
     "fn status_line", "fn castle_rules_tick", "fn apply_goto",
@@ -31,26 +31,6 @@ const PLAY: [&str; 50] = [
 const BODY: [(&str, &str); 2] = [
     ("    // Launch cinematic: pace the hops", "    // TEMP DIAG (FREESCAPE_DIAG=1): one-shot window-state dump"),
     ("    if gs.game_over || gs.game_won {\n        // ScummVM shows", "    // ── Camera transform"),
-];
-
-/// Where the port differs on purpose (docs/LANES.md): the original is changed the same way.
-/// Each text must be there exactly once.
-const CHANGES: [(&str, &str); 10] = [
-    // 1. Groups are stepped with the ghosts from area 255.
-    ("area_geo(gd, area_id)", "area_geo(gs, gd, area_id)"),
-    // 2. Crawling lowers the eye.
-    ("let eye_off = 2.0 - 0.5 /", "let eye_off = (if gs.crawling { 1.0 } else { 2.0 }) - 0.5 /"),
-    ("if gs.crawling { EYE_CRAWL } else { eye_off }", "eye_off"),
-    ("gs.crawling = false;", "gs.crawling = false; player.pos.y += 1.0;"),
-    ("gs.crawling = true;", "gs.crawling = true; player.pos.y -= 1.0;"),
-    // 3. A restart starts everything over, and all areas are known.
-    ("let areas = std::mem::take(&mut gs.areas);", "let areas = HashMap::new();"),
-    ("    area_data(gd, gs, gd.db.start_area);\n", "    for a in &gd.db.areas { area_data(gd, gs, a.area_id); }\n"),
-    // 4. No crush check in the step of a GOTO.
-    ("    if let Some((target, entrance)) = gs.pending_goto.take() {", "    let went = gs.pending_goto.is_some();\n    if let Some((target, entrance)) = gs.pending_goto.take() {"),
-    ("    if !gs.game_over && !gs.game_won {\n        const PR", "    if !went && !gs.game_over && !gs.game_won {\n        const PR"),
-    // Arriving on all fours: the entrance gives the standing eye.
-    ("        gs.needs_rebuild = true;\n    }\n\n    // ── Crush", "        if gs.crawling { player.pos.y -= 1.0; }\n        gs.needs_rebuild = true;\n    }\n\n    // ── Crush"),
 ];
 
 fn take(source: &str, item: &str, out: &mut String) {
@@ -80,7 +60,7 @@ fn take(source: &str, item: &str, out: &mut String) {
 }
 
 fn main() {
-    let path = "../../../FreescapeBevy/crates/freescape-engine/src/main.rs";
+    let path = "../../target/bevy/crates/freescape-engine/src/main.rs";
     println!("cargo:rerun-if-changed={path}");
     println!("cargo:rerun-if-changed=build.rs");
     let source = std::fs::read_to_string(path).expect(path).replace("\r\n", "\n");
@@ -101,10 +81,6 @@ fn main() {
         play.push_str(&source[at..end]);
     }
     play.push_str("}\n");
-    for (from, to) in CHANGES {
-        assert_eq!(play.matches(from).count(), 1, "{from}");
-        play = play.replace(from, to);
-    }
     let dir = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{dir}/original.rs"), level).unwrap();
     std::fs::write(format!("{dir}/play.rs"), play).unwrap();

@@ -20,7 +20,7 @@ Not covered by the comparison: the Direct3D picture, the HUD and the camera (loo
 sound as it is played (the samples were compared as WAV files).
 
 ## Found in FreescapeBevy
-Fixed here, see docs/LANES.md:
+Fixed in both on 2026-12-29:
 1. Ghost groups imported from area 255 are never stepped, so ghosts do not move.
 2. Crawling raises the eye: `EYE_CRAWL` 2.0 is above the standing 1.5 or 1.75.
 3. A restart keeps group animations and colour remaps of areas already visited.
@@ -50,3 +50,4 @@ Kept as they are:
 - Session 1: scaffold (`package.blood`), milestone 1 ported. `blood test` 3/3, `blood check` ok, `blood lint` 0 findings.
 - Session 2 (2026-12-29): data, VM, geometry and collision ported with the parity test; then nine lanes in parallel
   for the rest, joined by the game loop and the random-play comparison. 108 tests, lint 0 findings.
+- Session 3 (2026-12-29): the six bugs are fixed in FreescapeBevy too, and the comparison runs without exceptions.

@@ -108,12 +108,7 @@ fn triangles<'a>(
     for x in objects {
         geom::build_area(&mut groups, x, scale, map, delta, pairs, remaps);
     }
-    let mut tris: Vec<geom::Tri> = groups.into_iter().flatten().collect();
-    // The port winds the near and far face of cubes like all the others; the original does not.
-    for t in tris.iter_mut().filter(|t| t.cube && t.v[0][2] == t.v[1][2] && t.v[0][2] == t.v[2][2]) {
-        t.v.swap(1, 2);
-    }
-    tris
+    groups.into_iter().flatten().collect()
 }
 
 fn write_triangles(o: &mut String, name: &str, list: &[geom::Tri]) {
