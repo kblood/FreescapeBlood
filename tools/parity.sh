@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 DATA="${1:-../FreescapeBevy/tests/data}"
 # The original is read from this commit, not from the working tree, where other work may be going on.
-BEVY=6f0d1010d771caf646aed740c0ad9b069f353e88
+BEVY=5191cf8e2512cd3f85eb416789d1c9b5ca4e7ba0
 mkdir -p target
 if [ "$(cat target/bevy/COMMIT 2>/dev/null)" != $BEVY ]; then
     rm -rf target/bevy
