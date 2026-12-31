@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Runs the Blood port and the Rust original on the real game files and compares every line:
-# the data, geometry and pictures, and two rounds of random play through all areas.
+# Runs the Blood port and the Rust original on the real game files and compares every line: the
+# data, geometry and pictures; random play of the whole game; random play on the rules alone; and
+# the original's saved routes from the start of the game to its end.
 #   tools/parity.sh [DATA_DIR]     default: the test data of FreescapeBevy
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 DATA="${1:-../FreescapeBevy/tests/data}"
 # The original is read from this commit, not from the working tree, where other work may be going on.
-BEVY=5191cf8e2512cd3f85eb416789d1c9b5ca4e7ba0
+BEVY=554b83d23037b9393914ed9ffe48ac0cf3a765c7
 mkdir -p target
 if [ "$(cat target/bevy/COMMIT 2>/dev/null)" != $BEVY ]; then
     rm -rf target/bevy
@@ -19,16 +20,25 @@ fi
 blood=$!
 cargo build --release --quiet --manifest-path tools/rust-dump/Cargo.toml 2> target/rust-build.log || { cat target/rust-build.log; exit 1; }
 wait $blood
+ROUTES=target/bevy/crates/freescape-data/tests
+parts=("data:" "play0:0" "play1:1" "play2:2" "rules0:r0" "rules1:r1" "rules2:r2" "routes:route $(echo $ROUTES/route_*.txt)")
 jobs=()
-for part in "" 0 1; do
-    target/freescape-dump.exe "$DATA" "target/blood$part.txt" $part & jobs+=($!)
-    tools/rust-dump/target/release/rust-dump.exe "$DATA" "target/rust$part.txt" $part & jobs+=($!)
+for part in "${parts[@]}"; do
+    name=${part%%:*}
+    # shellcheck disable=SC2086
+    target/freescape-dump.exe "$DATA" "target/blood-$name.txt" ${part#*:} & jobs+=($!)
+    # shellcheck disable=SC2086
+    tools/rust-dump/target/release/rust-dump.exe "$DATA" "target/rust-$name.txt" ${part#*:} & jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait $job; done
-for part in "" 0 1; do
-    cmp "target/blood$part.txt" "target/rust$part.txt" && continue
-    diff "target/blood$part.txt" "target/rust$part.txt" | head -20 | cut -c1-600
+for part in "${parts[@]}"; do
+    name=${part%%:*}
+    cmp "target/blood-$name.txt" "target/rust-$name.txt" && continue
+    diff "target/blood-$name.txt" "target/rust-$name.txt" | head -20 | cut -c1-600
     exit 1
 done
-echo "PARITY OK: $(wc -l < target/rust.txt) lines, $(grep -c '^run ' target/rust.txt) VM runs," \
-    "$(grep -c '^picture ' target/rust.txt) pictures, $(cat target/rust[01].txt | grep -c '^step ') steps of play"
+count() { cat $2 | grep -c "$1"; }
+echo "PARITY OK: $(count '' target/rust-data.txt) lines of data, $(count '^picture ' target/rust-data.txt) pictures," \
+    "$(count '^step ' 'target/rust-play0.txt target/rust-play1.txt target/rust-play2.txt') frames of play," \
+    "$(count ' at ' 'target/rust-rules0.txt target/rust-rules1.txt target/rust-rules2.txt') acts on the rules," \
+    "$(count '^end 1 ' target/rust-routes.txt) routes won"

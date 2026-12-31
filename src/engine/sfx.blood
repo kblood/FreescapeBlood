@@ -8,6 +8,8 @@ pub const SAMPLE_RATE: u32 = 44100
 
 /// vr-sound.js BASE_SFX_GAIN.
 const BASE_GAIN: f32 = 0.15
+/// The original's sound for walking into something.
+pub const BUMP: u8 = 32
 
 @derive(Copy)
 enum Wave {
@@ -38,6 +40,7 @@ fn def_for(id: u8) -> SoundDef {
         8 => SoundDef { freq: 440.0, dur: 0.06, wave: .Triangle, slide_to: .None }
         9 => SoundDef { freq: 523.0, dur: 0.22, wave: .Triangle, slide_to: .None }
         13 => SoundDef { freq: 60.0, dur: 0.35, wave: .Sine, slide_to: .None }
+        BUMP => SoundDef { freq: 90.0, dur: 0.06, wave: .Triangle, slide_to: .Some(50.0) }
         // Unknown ids: the JS default.
         _ => SoundDef { freq: 440.0, dur: 0.05, wave: .Square, slide_to: .None }
     }

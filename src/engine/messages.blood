@@ -1,60 +1,147 @@
 namespace freescape.engine
 
-// Port of resolve_message, set_hud, the timer part of hud_message_update and status_line
-// in crates/freescape-engine/src/main.rs.
+// Port of crates/freescape-engine/src/messages.rs, the message line: one text at a time, in the
+// order the rules gave them. Also resolve_message and status_line of main.rs.
+
+/// How a text behaves next to others.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Must be read: stays until there was time for that.
+    Story
+    /// The state of a switch, such as the gait. Only the latest one matters.
+    Notice
+    /// "No effect" and "out of reach": shown only when nothing else is.
+    Hint
+}
+
+priv struct Line {
+    text: str
+    kind: Kind
+}
+
+/// Texts that can wait. The game has fewer than this many different ones on any path, and a text
+/// that is already waiting is not queued again.
+const MAX_WAITING: u64 = 32
+
+pub struct Messages {
+    now: Option<Line> = .None
+    /// Seconds that text has been shown.
+    shown: f32 = 0.0
+    waiting: Vec<Line> = []
+    /// The game has ended: the last text stays.
+    ended: bool = false
+}
+
+/// Seconds a text stays when nothing waits, and when something does.
+priv fn Line.seconds(l: Line) -> [f32; 2] {
+    let n: f32 = 0.0
+    for _ in l.text.chars() { n += 1.0 }
+    match l.kind {
+        .Story => [(3.0 + 0.07 * n).min(20.0), 1.0 + 0.045 * n]
+        .Notice => [1.5 + 0.03 * n, 0.8]
+        .Hint => [1.5, 0.0]
+    }
+}
+
+/// How the message with this number behaves.
+fn kind_of(number: u8) -> Kind {
+    match number {
+        freescape.rules.MSG_NO_EFFECT | freescape.rules.MSG_OUT_OF_REACH => .Hint
+        freescape.rules.MSG_CRAWL | freescape.rules.MSG_WALK | freescape.rules.MSG_RUN => .Notice
+        _ => .Story
+    }
+}
+
+/// The text to show, empty for none.
+pub fn Messages.text(m: Messages) -> str { if m.now is .Some(l) { l.text.clone() } else { "" } }
+
+pub fn Messages.waiting_count(m: Messages) -> u64 { m.waiting.len() }
+
+pub fn Messages.clear(mut m: Messages) { m = Messages {} }
+
+pub fn Messages.push(mut m: Messages, text: str, kind: Kind) {
+    if text.trim().is_empty() { return }
+    let line = Line { text: text.clone(), kind: kind }
+    let showing: Option<Kind> = .None
+    let same = false
+    if m.now is .Some(l) {
+        showing = .Some(l.kind)
+        same = l.text == text
+    }
+    if kind == Kind.Hint {
+        if showing.is_none() || showing == .Some(Kind.Hint) { m.show(line) }
+        return
+    }
+    if kind == Kind.Notice { m.waiting.retain { l => l.kind != Kind.Notice } }
+    if same {
+        if m.waiting.is_empty() { m.shown = 0.0 }
+        return
+    }
+    if showing == .Some(Kind.Story) || (showing == .Some(Kind.Notice) && kind == Kind.Story) {
+        for l in m.waiting { if l.text == text { return } }
+        if m.waiting.len() == MAX_WAITING { if (try m.waiting.remove(0)).ok() is .Some(_) {} }
+        m.waiting.push(line)
+        return
+    }
+    m.show(line)
+}
+
+priv fn Messages.show(mut m: Messages, line: Line) {
+    m.now = .Some(line.clone())
+    m.shown = 0.0
+}
+
+/// The text of the end comes last and stays.
+pub fn Messages.push_last(mut m: Messages, text: str) {
+    m.push(text, .Story)
+    m.ended = true
+}
+
+pub fn Messages.tick(mut m: Messages, seconds: f32) {
+    let last = m.waiting.is_empty()
+    let over = false
+    if m.now is .Some(l) {
+        m.shown += seconds
+        let stays = l.seconds()
+        over = m.shown >= (if last { stays[0] } else { stays[1] })
+    }
+    if !over || (m.ended && last) { return }
+    m.shown = 0.0
+    m.now = if last { .None } else { (try m.waiting.remove(0)).ok() }
+}
 
 /// The text of a PRINT number: a message, or the lines of a riddle.
-pub fn Game.message(g: Game, number: u8) -> str {
+pub fn Game.message(g: Game, number: u8) -> str { resolve_message(g.strings, g.riddles, number) }
+
+priv fn resolve_message(strings: Vec<str>, riddles: Vec<freescape.data.Riddle>, number: u8) -> str {
     if number >= 129 {
         let r = (number - 129).to_u64()
-        if r < g.riddles.len() && g.riddles[r].lines.len() > 0 {
+        if r < riddles.len() && riddles[r].lines.len() > 0 {
             let out: str = ""
-            for i in 0u64..g.riddles[r].lines.len() {
+            for i in 0u64..riddles[r].lines.len() {
                 if i > 0 { out.push("\n") }
-                out.push(g.riddles[r].lines[i].text)
+                out.push(riddles[r].lines[i].text)
             }
             return out
         }
         return "RIDDLE $r"
     }
     let n = number.to_u64()
-    if n < g.strings.len() { return g.strings[n].clone() }
+    if n < strings.len() { return strings[n].clone() }
     "Message $number"
-}
-
-/// Shows a text for some seconds, or queues it behind the one that is showing.
-pub fn Play.say(mut p: Play, text: str, seconds: f32) {
-    if p.message.text.len() > 0 && p.message.seconds > 0.0 {
-        if p.message.text == text { return }
-        if p.waiting.len() > 0 && p.waiting[p.waiting.len() - 1].text == text { return }
-        if p.waiting.len() >= 4 {
-            if (try p.waiting.remove(0)).ok() is .Some(_) { }
-        }
-        p.waiting.push(Message { text: text.clone(), seconds: seconds })
-    } else {
-        p.message = Message { text: text.clone(), seconds: seconds }
-    }
-}
-
-pub fn Play.tick_messages(mut p: Play, dt: f32) {
-    if p.message.seconds > 0.0 { p.message.seconds -= dt }
-    if p.message.seconds <= 0.0 && p.waiting.len() > 0 {
-        if (try p.waiting.remove(0)).ok() is .Some(next) { p.message = next }
-    }
 }
 
 /// Keys, score, strength and spirits, as the original's menu writes them.
 pub fn Play.status(p: Play, g: Game) -> str {
-    let keys = p.keys.len()
-    let score = p.state.vars[61]
-    let shield = p.state.vars[29]
-    let spirits = p.state.vars[28]
+    let keys = p.game.keys.len()
+    let strength = p.game.strength()
+    let spirits = p.game.spirits_killed()
     let keys_text = if 141 < g.strings.len() { g.strings[141].replace("X", "$keys").trim() } else { "$keys KEYS COLLECTED" }
-    let clamped = if shield < 0 { 0 } else if shield > 24 { 24 } else { shield }
+    let clamped = if strength < 0 { 0 } else if strength > 24 { 24 } else { strength }
     let tier = clamped.to_u64() / 6
     let tier_text = if 135 + tier < g.strings.len() { g.strings[135 + tier].trim() } else { "?" }
     let spirits_text = if 133 < g.strings.len() { g.strings[133].replace("X", "$spirits").trim() } else { "$spirits DESTROYED" }
-    let score_text = zero_padded(score, 7)
+    let score_text = zero_padded(p.game.score(), 7)
     "$keys_text · $score_text · $tier_text · $spirits_text"
 }
 
@@ -73,106 +160,89 @@ priv fn zero_padded(x: i32, width: u64) -> str {
     out
 }
 
-test "a message shows at once and a second one waits behind it" {
-    let p = test_play()
-    p.say("first", 1.0)
-    p.say("second", 1.0)
-    assert p.message.text == "first"
-    assert p.waiting.len() == 1
-    assert p.waiting[0].text == "second"
+/// Everything shown over a long time; each text at least `least` seconds.
+priv fn watch(mut m: Messages, least: f32) -> Vec<str> {
+    let seen: Vec<str> = []
+    let time: f32 = least
+    for _ in 0..36000 {
+        let text = m.text()
+        if text.is_empty() { break }
+        if seen.is_empty() || seen[seen.len() - 1] != text {
+            assert time >= least
+            seen.push(text)
+            time = 0.0
+        }
+        time += 1.0 / 60.0
+        m.tick(1.0 / 60.0)
+    }
+    seen
 }
 
-test "the queue keeps four messages and drops the oldest" {
-    let p = test_play()
-    for t in ["a", "b", "c", "d", "e", "f"] { p.say(t, 1.0) }
-    assert p.message.text == "a"
-    assert p.waiting.len() == 4
-    assert p.waiting[0].text == "c"
-    assert p.waiting[3].text == "f"
+test "every message is shown in order for long enough" {
+    let m = Messages {}
+    let texts: Vec<str> = []
+    for i in 0..12 { texts.push("message number $i") }
+    for t in texts { m.push(t, .Story) }
+    assert watch(mut m, 1.5) == texts
 }
 
-test "the same text twice in a row is shown and queued once" {
-    let p = test_play()
-    p.say("same", 1.0)
-    p.say("same", 1.0)
-    assert p.waiting.len() == 0
-    p.say("next", 1.0)
-    p.say("next", 1.0)
-    assert p.waiting.len() == 1
+test "hints never cover a message" {
+    let m = Messages {}
+    m.push("NO EFFECT", .Hint)
+    assert m.text() == "NO EFFECT"
+    m.push("A LARGE KEY", .Story)
+    // A message replaces a hint at once.
+    assert m.text() == "A LARGE KEY"
+    m.push("OUT OF REACH", .Hint)
+    assert watch(mut m, 0.0).len() == 1
 }
 
-test "a queued message takes over when the shown one runs out" {
-    let p = test_play()
-    p.say("first", 1.0)
-    p.say("second", 3.0)
-    p.tick_messages(0.5)
-    assert p.message.text == "first"
-    p.tick_messages(0.5)
-    assert p.message.text == "second"
-    assert p.message.seconds == 3.0
-    assert p.waiting.len() == 0
+test "only the latest gait is told" {
+    let m = Messages {}
+    m.push("A RIDDLE", .Story)
+    for t in ["CRAWL", "WALK", "RUN"] { m.push(t, .Notice) }
+    let want: Vec<str> = ["A RIDDLE", "RUN"]
+    assert watch(mut m, 0.0) == want
+}
+
+test "no more than 32 messages wait, and none twice" {
+    let m = Messages {}
+    for i in 0..1000 {
+        m.push("NOT ENOUGH ROOM", .Story)
+        m.push("text $i", .Story)
+    }
+    assert m.waiting.len() == MAX_WAITING
+    m.clear()
+    for _ in 0..1000 { m.push("NOT ENOUGH ROOM", .Story) }
+    assert m.waiting.is_empty()
+}
+
+test "the text of the end stays" {
+    let m = Messages {}
+    m.push("GLUG GLUG GLUG", .Story)
+    m.push_last("THE END")
+    for _ in 0..100 { m.tick(1.0) }
+    assert m.text() == "THE END"
 }
 
 test "a riddle with lines joins them with newlines" {
-    let g = test_game(["", ""], [test_riddle(["one", "two"])])
-    assert g.message(129) == "one\ntwo"
+    assert resolve_message([], [test_riddle(["one", "two"])], 129) == "one\ntwo"
 }
 
 test "a riddle without lines gives its number" {
-    let g = test_game(["", ""], [test_riddle([])])
-    assert g.message(129) == "RIDDLE 0"
-    assert g.message(130) == "RIDDLE 1"
+    assert resolve_message([], [test_riddle([])], 129) == "RIDDLE 0"
+    assert resolve_message([], [test_riddle([])], 130) == "RIDDLE 1"
 }
 
 test "a missing string gives Message and its number" {
-    let g = test_game(["zero", "one"], [])
-    assert g.message(1) == "one"
-    assert g.message(7) == "Message 7"
+    assert resolve_message(["zero", "one"], [], 1) == "one"
+    assert resolve_message(["zero", "one"], [], 7) == "Message 7"
 }
 
 test "the score is padded to seven digits with the sign first" {
     assert zero_padded(42, 7) == "0000042"
     assert zero_padded(-42, 7) == "-000042"
     assert zero_padded(12345678, 7) == "12345678"
-}
-
-priv fn test_play() -> Play {
-    Play {
-        state: freescape.data.FclState.new(),
-        world: freescape.data.World.new(1),
-        level: test_level(),
-        remaps: [],
-    }
-}
-
-priv fn test_level() -> Level {
-    Level {
-        area_id: 1,
-        name: "test",
-        scale: 1,
-        objects: [],
-        scenery: [],
-        colliders: [],
-        supports: [],
-        volumes: [],
-        targets: [],
-        conditions: [],
-        floor_y: 0.0,
-        sky: [0.0; 3],
-        usual_bg: [0.0; 3],
-        under_fire_bg: [0.0; 3],
-    }
-}
-
-priv fn test_game(move strings: Vec<str>, move riddles: Vec<freescape.data.Riddle>) -> Game {
-    Game {
-        db: [],
-        castle: freescape.data.CastleDb { number_of_areas: 0, start_area: 0, start_entrance: 0, color_map: [], areas: [] },
-        strings: strings,
-        shared: [],
-        riddles: riddles,
-        conditions: [],
-    }
 }
 
 priv fn test_riddle(lines: [str]) -> freescape.data.Riddle {

@@ -1,58 +1,38 @@
 namespace freescape.tools
 
-// Random play: every area is visited, walked through, shot at and used. After each step the
-// whole state is written. tools/rust-dump/src/play.rs does the same with the original's rules.
+// Random play of the whole game: every area is visited, walked through, shot at and used, with
+// frames of all lengths. After each frame everything a player can see or hear is written.
+// tools/rust-dump/src/play.rs does the same with the original's code.
 
-const PLAY_STEPS: u64 = 300
-const STEP_TIMES: [f32; 3] = [1.0 / 60.0, 1.0 / 30.0, 0.1]
+const PLAY_STEPS: u64 = 400
+const STEP_TIMES: [f32; 6] = [1.0 / 120.0, 1.0 / 60.0, 1.0 / 60.0, 1.0 / 30.0, 0.1, 0.4]
 const TOUCHED: [u64; 8] = [28, 30, 31, 32, 61, 8, 1, 2]
 
 fn Out.flag(mut o: Out, v: bool) { o.int(if v { 1 } else { 0 }) }
 
-fn Out.id(mut o: Out, v: Option<u8>) { o.int(if v is .Some(id) { id.to_i64() } else { -1 }) }
-
-/// Everything a step can change, as one line.
+/// Everything a frame can change, as one line.
 fn Out.play(mut o: Out, p: freescape.engine.Play, g: freescape.engine.Game) {
     o.word("step")
     let area = p.level.area_id
     o.int(area.to_i64())
-    o.flag(p.crawling)
-    o.int(match p.ending { .Playing => 0i64, .Won => 1, .Lost => 2 })
+    o.int(p.game.gait.index().to_i64())
+    o.int(ending_number(p.game.ending))
     o.flag(p.under_fire)
-    o.flag(p.creature_started)
-    o.int(p.spirits_meter.to_i64())
-    o.int(p.countdown)
-    o.id(p.last_collided)
-    o.id(p.standing_on)
-    o.flag(p.cinematic.is_some())
-    o.int(p.waiting.len().to_i64())
-    o.int(p.state.score.to_i64())
-    o.int(p.state.energy.to_i64())
-    o.int(p.state.shield.to_i64())
-    for v in p.inside { o.int(v.to_i64()) }
-    o.int(-9)
-    for v in 0u64..64 { o.int(p.state.vars[v].to_i64()) }
-    for b in p.state.bits { o.int(b.to_i64()) }
-    for x in p.level.objects {
-        let s = p.world.object(area, x.id) ?? freescape.data.ObjState {}
-        o.int(if s.invisible { 1i64 } else { 0 } + if s.destroyed { 2i64 } else { 0 })
-    }
+    o.flag(p.in_cut())
+    o.int(p.messages.waiting_count().to_i64())
     for r in p.remaps[area.to_u64()] { o.int(r.from.to_i64() * 16 + r.to.to_i64()) }
-    let moves: Vec<f32> = []
-    for x in p.level.objects {
-        if x.obj_type != 15 || x.group_ops.is_empty() { continue }
-        for s in p.groups {
-            if s.area != area || s.id != x.id { continue }
-            o.int(s.id.to_i64())
-            o.int(s.step.to_i64())
-            o.flag(s.active)
-            o.flag(s.destroyed)
-            for m in s.moved { for v in m { moves.push(v) } }
-        }
+    o.int(-9)
+    for x in p.level.scenery { if !p.is_shown(g, x.id) { o.int(x.id.to_i64()) } }
+    for x in p.level.scenery {
+        let by = p.shift(g, x)
+        if by == [0.0f32, 0.0, 0.0] { continue }
+        o.int(x.id.to_i64())
+        o.f32s(by)
     }
     o.f32s(p.pos)
-    o.f32s([p.yaw, p.pitch, p.message.seconds, p.sensor_part, p.timeout_part])
-    o.f32s(moves)
+    o.f32s([p.yaw, p.pitch])
+    // A haunted view shakes with the time, which the original takes from its window.
+    if !p.under_fire { o.f32s(p.camera(g).pos) }
     for t in p.tracers {
         o.f32s(t.from)
         o.f32s(t.dir)
@@ -60,7 +40,7 @@ fn Out.play(mut o: Out, p: freescape.engine.Play, g: freescape.engine.Game) {
     }
     o.flag(p.hush)
     for s in p.sounds { o.int(s.to_i64()) }
-    let text = p.message.text.replace("\n", "/")
+    let text = p.messages.text().replace("\n", "/")
     o.word("$text|${p.status(g)}")
     o.end()
 }
@@ -74,55 +54,47 @@ fn Out.plays(mut o: Out, g: freescape.engine.Game, round: u64) {
         o.int(round.to_i64())
         o.end()
         let .Some(p) = freescape.engine.Play.new(g) else { return }
-        let there = freescape.data.Place { area: a.area_id, id: (rng.next() % 32).to_u8() }
-        p.say(freescape.engine.CONTROLS, 12.0)
-        p.goto = .Some(there)
-        if round == 1 {
-            // The middle of some other game.
-            for b in 1u64..31 { p.state.bits[b] = (rng.next() % 2).to_u8() }
-            p.countdown = 1 + (rng.next() % 300).to_i64()
-        }
+        let entrance = (rng.next() % 32).to_u8()
+        p.put(g, a.area_id, entrance, .None)
+        // The middle of some other game.
+        if round > 0 { for b in 1u64..31 { p.game.bits[b] = (rng.next() % 2).to_u8() } }
         let held = 0u64
         for _ in 0u64..PLAY_STEPS {
-            let dt = STEP_TIMES[rng.next() % 3]
+            let dt = STEP_TIMES[rng.next() % 6]
             if rng.next() % 12 == 0 { held = rng.next() % 16 }
             let look: [f32; 2] = [(rng.next() % 41).to_f32() - 20.0, (rng.next() % 21).to_f32() - 10.0]
-            let act = rng.next() % 24
-            let jump = rng.next() % 10
+            let act = rng.next() % 28
+            let jump = rng.next() % 16
             let pick = rng.next()
             let off = rng.next() % 6
-            // Before an object, looking at it: programs get something to do.
-            if jump == 0 && !p.level.volumes.is_empty() {
+            p.tracers.clear()
+            p.sounds.clear()
+            p.hush = false
+            // Before an object, looking some way: programs get something to do.
+            if jump == 0 && !p.level.volumes.is_empty() && p.game.ending.is_none() {
                 let v = p.level.volumes[pick % p.level.volumes.len()]
-                p.pos = [(v.lo[0] + v.hi[0]) * 0.5, (v.lo[1] + v.hi[1]) * 0.5, v.hi[2] + off.to_f32()]
-                p.yaw = 0.0
-                p.pitch = 0.0
+                p.put(g, p.level.area_id, entrance, .Some([(v.lo[0] + v.hi[0]) * 0.5, (v.lo[1] + v.hi[1]) * 0.5, v.hi[2] + off.to_f32()]))
             }
             let input = freescape.engine.Input {
                 forward: held % 2 == 1,
                 back: held / 2 % 2 == 1,
                 left: held / 4 % 2 == 1,
                 right: held / 8 == 1,
-                look: if jump == 0 { [0.0, 0.0] } else { look },
-                shoot: act < 2,
-                reach: act == 2 || act == 3,
-                crawl: act == 4,
-                restart: act == 5,
+                look: look,
+                shoot: act < 3,
+                reach: act >= 3 && act < 6,
+                crawl: act == 6,
+                restart: act == 7,
+                run: act == 8,
             }
-            if act == 6 {
+            if act == 9 {
                 let var = TOUCHED[rng.next() % 8]
-                p.state.vars[var] = (rng.next() % 30).to_i32()
+                p.game.vars[var] = (rng.next() % 30).to_i32()
             }
-            if act == 7 {
-                p.state.shield = 24
-                p.state.vars[29] = 24
-            }
-            let again = act == 5 && p.ending != .Playing
-            p.tracers.clear()
-            p.sounds.clear()
-            p.hush = false
+            if act == 10 { p.game.vars[29] = 24 }
+            let again = act == 7 && p.game.ending.is_some()
             p.step(g, input, dt)
-            if again { p.goto = .Some(there) }
+            if again { p.put(g, a.area_id, entrance, .None) }
             o.play(p, g)
         }
     }

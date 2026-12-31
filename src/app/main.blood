@@ -11,19 +11,20 @@ const HELP: str = "freescape [DATA_DIR] [options]
   --mute          no sound
 For tests, with a fixed step of 1/60 s:
   --frames N      stop after N frames
-  --hold K:A-B    hold key K (W A S D F C R, or X = shoot) from frame A to B
+  --hold K:A-B    hold key K (W A S D F C R, X = shoot, T = shift) from frame A to B
   --look X:Y      mouse movement in every frame
   --hidden        no window on the screen
   --shot FILE     write the last frame as a BMP file
 "
 const TITLE_NAME: str = "Castle Master"
 /// Longer frames than this are played as this: a hanging window is not a leap through a wall.
-const LONGEST_STEP: f32 = 0.1
+const LONGEST_STEP: f32 = 0.25
 const FIXED_STEP: f32 = 1.0 / 60.0
 const TRACER_HALF_WIDTH: f32 = 0.03
 const TRACER_COLOUR: u32 = 0xFFBBEEFF
 
 const KEY_ENTER: u8 = 13
+const KEY_SHIFT: i32 = 16
 const KEY_ESCAPE: i32 = 27
 const KEY_SPACE: u8 = 32
 
@@ -36,7 +37,7 @@ priv struct Hold {
 
 priv struct Options {
     dir: str = ""
-    area: Option<freescape.data.Place> = .None
+    area: Option<freescape.rules.Place> = .None
     width: i32 = 1280
     height: i32 = 720
     intro: bool = true
@@ -78,7 +79,7 @@ priv fn parse_options(args: Vec<str>) -> Option<Options> {
                 match a {
                     "--area" => {
                         let n = two(v, ":")
-                        o.area = .Some(freescape.data.Place { area: n[0].to_u8(), id: n[1].to_u8() })
+                        o.area = .Some(freescape.rules.Place { area: n[0].to_u8(), id: n[1].to_u8() })
                     }
                     "--size" => {
                         let n = two(v, "x")
@@ -146,6 +147,7 @@ priv fn read_input(o: Options, frame: u64) -> freescape.engine.Input needs { fre
         shoot: (click && captured) || pressed(o, 'X', frame),
         reach: struck(o, 'F', frame),
         crawl: struck(o, 'C', frame),
+        run: freescape.host.Native.key_pressed(KEY_SHIFT) != 0 || pressed(o, 'T', frame),
         restart: struck(o, 'R', frame) || struck(o, KEY_ENTER, frame) || struck(o, KEY_SPACE, frame),
     }
 }
@@ -191,7 +193,7 @@ priv fn draw_items(items: Vec<Item>) needs { freescape.host.Native } {
 }
 
 priv fn draw(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, intro: Option<f32>) needs { freescape.host.Native } {
-    let m = p.camera().matrix(320.0 / 200.0)
+    let m = p.camera(g).matrix(320.0 / 200.0)
     let matrix: Vec<f32> = Vec.with_capacity(16)
     for row in m.m { for v in row { matrix.push(v) } }
     freescape.host.Native.begin(matrix, freescape.engine.packed(p.backdrop()))
@@ -215,7 +217,7 @@ priv fn play_sounds(mut p: freescape.engine.Play, mut bank: Vec<Vec<f32>>) needs
 
 priv fn play(o: Options, g: freescape.engine.Game, art: Art) -> u8 needs { freescape.host.Native } {
     let .Some(p) = freescape.engine.Play.new(g) else { return 1 }
-    if o.area is .Some(place) { p.enter(g, place.area, place.id) }
+    if o.area is .Some(place) { p.put(g, place.area, place.id, .None) }
     let flags = if o.hidden { 3 } else if o.frames > 0 { 2 } else { 0 }
     if freescape.host.Native.open(o.width, o.height, TITLE_NAME, flags) == 0 { return 1 }
     if !art.border.is_empty() { freescape.host.Native.border_art(art.border, 320, 200) }
@@ -234,7 +236,8 @@ priv fn play(o: Options, g: freescape.engine.Game, art: Art) -> u8 needs { frees
             intro = .Some(seconds + dt)
             if seconds >= INTRO_READY && any_key() {
                 intro = .None
-                p.say("Welcome to Castle Master · ${freescape.engine.CONTROLS}", 12.0)
+                p.messages.push(freescape.engine.WELCOME, .Story)
+                p.messages.push(freescape.engine.CONTROLS, .Story)
             }
         } else {
             p.step(g, read_input(o, frame), dt)

@@ -1,0 +1,211 @@
+namespace freescape.tools.audit
+
+// The checks of --smoke, --smoke-spawn-audit and --smoke-exec-all: what a player meets, played by the
+// rules. A trap in them stops the whole audit.
+
+/// 12 seconds of the game's clock.
+const LONG_WAIT: u32 = 600
+const GOTO: u8 = 18
+const SETVAR: u8 = 20
+const NEW_KEY: u8 = 32
+
+@derive(Copy)
+priv struct Stand {
+    /// The eyes, and the heading in degrees to the middle of the object.
+    eyes: [f32; 3]
+    heading: f32
+}
+
+/// All places that a list of instructions leads to.
+priv fn add_places(code: Vec<freescape.data.FclInstruction>, mut out: Vec<freescape.rules.Place>) {
+    for i in code {
+        if i.opcode != GOTO { continue }
+        let there = freescape.rules.Place { area: i.source, id: i.destination.to_u8() }
+        let known = false
+        for p in out { if p == there { known = true } }
+        if !known { out.push(there) }
+    }
+}
+
+/// The scripts of the objects of an area, the shared ones it refers to included.
+priv fn area_scripts(g: freescape.engine.Game, area: freescape.rules.AreaData) -> Vec<Vec<freescape.data.FclInstruction>> {
+    let out: Vec<Vec<freescape.data.FclInstruction>> = []
+    for id in 0u64..256 {
+        if g.world.slot(area.id, id.to_u8()) is .Some(s) {
+            let code = g.world.objects[s].code.instructions.clone()
+            if !code.is_empty() { out.push(code) }
+        }
+    }
+    out
+}
+
+/// What the graph of all GOTOs connects, whatever condition they have: the area where the game is
+/// won and all areas with keys must be on it.
+fn check_graph(mut r: Report, g: freescape.engine.Game) {
+    let reached: Vec<bool> = Vec.filled<bool>(256, false)
+    let queue: Vec<u8> = [g.world.start_area]
+    reached[g.world.start_area.to_u64()] = true
+    let next = 0u64
+    while next < queue.len() {
+        let id = queue[next]
+        next += 1
+        if !g.world.has_area(id) { continue }
+        let ways: Vec<freescape.rules.Place> = []
+        for code in area_scripts(g, g.world.areas[g.world.area_number(id)]) { add_places(code, mut ways) }
+        for w in ways {
+            if reached[w.area.to_u64()] { continue }
+            reached[w.area.to_u64()] = true
+            queue.push(w.area)
+        }
+    }
+    let (areas, connected, keys, lost_keys) = (0u64, 0u64, 0u64, 0u64)
+    let apart: str = ""
+    for a in g.world.areas {
+        areas += 1
+        if reached[a.id.to_u64()] { connected += 1 } else { apart = "$apart ${a.id}" }
+        let key = false
+        for code in area_scripts(g, a) {
+            for i in code { if i.opcode == SETVAR && i.source == NEW_KEY && i.destination >= 1 && i.destination <= 10 { key = true } }
+        }
+        if !key { continue }
+        keys += 1
+        if !reached[a.id.to_u64()] { lost_keys += 1 }
+    }
+    let ok = lost_keys == 0 && reached[freescape.rules.WIN_AREA.to_u64()] && areas == g.castle.areas.len()
+    r.result("graph", "$connected of $areas areas connected to the start, $keys with keys, $lost_keys of them apart", ok)
+    r.line("  not connected:$apart")
+}
+
+/// A new game begins free to move, and nothing happens to a player who only looks for 10 seconds.
+fn check_start(mut r: Report, g: freescape.engine.Game) {
+    let game = freescape.rules.Game.new(g.world, false)
+    let inside = game.embedded_in(g.world).len()
+    let (area, strength) = (game.area_id(g.world), game.strength())
+    game.pass_ticks(g.world, 500)
+    let ok = inside == 0 && game.ending.is_none() && game.strength() == strength && game.area_id(g.world) == area
+    r.result("start", "area $area, inside $inside objects, strength $strength and after 10 s ${game.strength()}", ok)
+}
+
+/// Where the entrances that some GOTO leads to put the player (informational): the original has some
+/// inside walls and over pits.
+fn check_entrances(mut r: Report, g: freescape.engine.Game) {
+    let ways: Vec<freescape.rules.Place> = []
+    for a in g.world.areas {
+        for code in area_scripts(g, a) { add_places(code, mut ways) }
+        for c in a.conditions { add_places(c.instructions, mut ways) }
+    }
+    for c in g.world.global_conditions { add_places(c.instructions, mut ways) }
+    let inside: str = ""
+    let hurt: str = ""
+    for w in ways {
+        if !g.world.has_area(w.area) { continue }
+        let game = freescape.rules.Game.new(g.world, false)
+        game.goto(g.world, w.area, w.id)
+        if game.area_id(g.world) == w.area && !game.embedded_in(g.world).is_empty() { inside = "$inside ${w.area}:${w.id}" }
+        let before = game.strength()
+        game.pass_ticks(g.world, 50)
+        let lost = match game.ending {
+            .Some(.Won) | .None => false
+            _ => true
+        }
+        if lost || game.strength() < before { hurt = "$hurt ${w.area}:${w.id}" }
+    }
+    r.result("entrances", "${ways.len()} that a GOTO leads to", true)
+    r.line("  inside a solid object:$inside")
+    r.line("  hurt within a second of arriving:$hurt")
+}
+
+/// The state of a new game whose player has just come to an area.
+priv fn arrived(g: freescape.engine.Game, area: u8) -> freescape.rules.Game {
+    let game = freescape.rules.Game.new(g.world, false)
+    let entrance = 0u8
+    for id in 0u8..255 {
+        if entrance == 0 && g.world.entrance(area, id) is .Some(e) { entrance = e.id }
+    }
+    game.goto(g.world, area, entrance)
+    game
+}
+
+/// Places for the eyes on each side of an object, near and a little further off, at the height of a
+/// player on its floor and level with its middle.
+priv fn stands(o: freescape.data.FObject, scale: i32) -> Vec<Stand> {
+    let unit: f32 = 32.0 / scale.to_f32()
+    let lo: [f32; 3] = [0.0; 3]
+    let hi: [f32; 3] = [0.0; 3]
+    let mid: [f32; 3] = [0.0; 3]
+    for a in 0u64..3 {
+        lo[a] = o.pos[a].to_f32() * unit
+        hi[a] = lo[a] + o.size[a].to_f32() * unit
+        mid[a] = (lo[a] + hi[a]) / 2.0
+    }
+    let out: Vec<Stand> = []
+    for off in [24.0f32, 64.0] {
+        for y in [lo[1] + 48.0, mid[1]] {
+            out.push(Stand { eyes: [lo[0] - off, y, mid[2]], heading: 0.0 })
+            out.push(Stand { eyes: [hi[0] + off, y, mid[2]], heading: 180.0 })
+            out.push(Stand { eyes: [mid[0], y, lo[2] - off], heading: 90.0 })
+            out.push(Stand { eyes: [mid[0], y, hi[2] + off], heading: 270.0 })
+        }
+    }
+    out
+}
+
+/// Runs the programs of the whole castle the way a player sets them off: beside every object that has
+/// one the player uses it, shoots it and walks into it, and then waits 12 seconds. No text may be
+/// missing, and the player must end up somewhere in the castle.
+fn check_programs(mut r: Report, g: freescape.engine.Game) {
+    let w = g.world.clone()
+    let (programs, ran, games, bad) = (0u64, 0u64, 0u64, 0u64)
+    for a in w.areas {
+        if a.id == 255 { continue }
+        let first = arrived(g, a.id)
+        for id in 0u64..256 {
+            let .Some(s) = w.slot(a.id, id.to_u8()) else { continue }
+            if w.objects[s].code.instructions.is_empty() { continue }
+            programs += 1
+            let seen = false
+            for stand in stands(w.objects[s].source, a.scale) {
+                for way in 0u64..3 {
+                    let game = first.clone()
+                    game.events.clear()
+                    game.put(stand.eyes)
+                    if way < 2 {
+                        let .Some(view) = game.aim_at(w, id.to_u8()) else { continue }
+                        game.look(view[0], view[1])
+                    }
+                    games += 1
+                    let events: Vec<freescape.rules.GameEvent> = []
+                    if way == 0 {
+                        game.activate(w)
+                    } else if way == 1 {
+                        game.shoot(w)
+                    } else {
+                        for _ in 0u64..3 {
+                            game.step(w, stand.heading, .Forward)
+                            for e in game.events { events.push(e) }
+                        }
+                        game.step(w, stand.heading, .Forward)
+                    }
+                    for e in game.events { events.push(e) }
+                    game.pass_ticks(w, LONG_WAIT)
+                    for e in game.events { events.push(e) }
+                    for e in events {
+                        let missing = match e {
+                            .Message(m) => m.to_u64() >= g.strings.len()
+                            .Riddle(n) => n.to_u64() >= g.riddles.len()
+                            .Goto { area, .. } => !w.has_area(area)
+                            _ => false
+                        }
+                        if missing {
+                            bad += 1
+                            if bad <= 20 { r.line("  a${a.id}/o$id: a message or an area that is not there") }
+                        }
+                        if e is .Code { area, id: other, .. } { if area == a.id && other.to_u64() == id { seen = true } }
+                    }
+                }
+            }
+            if seen { ran += 1 }
+        }
+    }
+    r.result("programs", "$programs objects with a program, $ran of them set off, $games games", bad == 0)
+}

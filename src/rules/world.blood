@@ -403,7 +403,6 @@ fn World.add_group(mut w: World, object: u16, members: Vec<u16>) {
 pub fn World.has_area(w: World, id: u8) -> bool { w.area_index[id.to_u64()] != NONE }
 
 /// Index into `areas`; the area must be there.
-/// Where the area lies in `areas`.
 pub fn World.area_number(w: World, id: u8) -> u64 { w.area_index[id.to_u64()].to_u64() }
 
 /// Index into `objects`.

@@ -39,14 +39,13 @@ const INTRO_READY: f32 = 2.5
 pub fn hud(p: freescape.engine.Play, g: freescape.engine.Game, font: Vec<Vec<u8>>, w: f32, h: f32, intro: Option<f32>) -> Vec<Item> {
     let items: Vec<Item> = []
     items.push(Item.Border)
-    push_strength(mut items, w, h, p.state.shield, p.state.max_shield)
+    push_strength(mut items, w, h, p.game.strength(), freescape.rules.MAX_STRENGTH)
     push_area_name(mut items, p.level.name, font, w, h)
-    if p.message.seconds > 0.0 { push_message(mut items, p.message.text, w, h) }
+    let text = p.messages.text()
+    if !text.is_empty() { push_message(mut items, text, w, h) }
     push_crosshair(mut items, w, h, p.flash > 0.0)
-    match p.ending {
-        .Playing => {}
-        _ => push_ending(mut items, p.status(g), w, h),
-    }
+    // The score at the end. How to start again is in the message.
+    if p.game.ending.is_some() { push_shadowed(mut items, w / 2.0, tall(h, 12.0), tall(h, 20.0), WHITE, true, p.status(g), h) }
     // The title comes last, so its plate covers the crosshair and the messages.
     if intro is .Some(secs) { push_title(mut items, secs, w, h) }
     items
@@ -187,12 +186,6 @@ priv fn push_crosshair(mut out: Vec<Item>, w: f32, h: f32, flash: bool) {
     let cy: f32 = h / 2.0
     out.push(Item.Rect { x: cx - wide(w, 10.0), y: cy - tall(h, 1.0), w: wide(w, 20.0), h: tall(h, 2.0), colour: colour })
     out.push(Item.Rect { x: cx - wide(w, 1.0), y: cy - tall(h, 10.0), w: wide(w, 2.0), h: tall(h, 20.0), colour: colour })
-}
-
-/// The status line at the top and the restart hint below the middle, once the game has ended.
-priv fn push_ending(mut out: Vec<Item>, status: str, w: f32, h: f32) {
-    push_shadowed(mut out, w / 2.0, tall(h, 12.0), tall(h, 20.0), WHITE, true, status, h)
-    push_shadowed(mut out, w / 2.0, h / 2.0 + tall(h, 40.0), tall(h, 26.0), WHITE, true, "R: restart", h)
 }
 
 /// The title plate: a dark backdrop and the centred lines. Drawn last, so it covers the rest.

@@ -19,7 +19,7 @@ fn spread(r: &mut Rng, half: u64) -> f32 {
     (r.next() % (half * 32)) as f32 / 16.0 - half as f32
 }
 
-fn ending(e: Option<Ending>) -> u8 {
+pub fn ending(e: Option<Ending>) -> u8 {
     match e {
         None => 0,
         Some(Ending::Won) => 1,

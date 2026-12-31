@@ -260,19 +260,19 @@ fn Game.offset(g: Game, o: WorldObject, scale: i32) -> [f32; 3] {
     by
 }
 
-fn Game.set_visible(mut g: Game, w: World, area: u8, slot: u64, visible: bool, destroyed: bool) {
-    if g.hidden[slot] == !visible && g.destroyed[slot] == destroyed { return }
-    g.hidden[slot] = !visible
-    g.destroyed[slot] = destroyed
+fn Game.set_state(mut g: Game, w: World, area: u8, slot: u64, now: ObjState) {
+    if g.hidden[slot] == now.invisible && g.destroyed[slot] == now.destroyed { return }
+    g.hidden[slot] = now.invisible
+    g.destroyed[slot] = now.destroyed
     g.stale = true
-    g.events.push(.Object { area: area, id: w.objects[slot].source.id, visible: visible, destroyed: destroyed })
+    g.events.push(.Object { area: area, id: w.objects[slot].source.id, visible: !now.invisible, destroyed: now.destroyed })
 }
 
 /// VIS, INVIS and TOGVIS.
-fn Game.change_object(mut g: Game, w: World, area: u8, id: u8, visible: bool, destroyed: bool) {
+fn Game.change_object(mut g: Game, w: World, area: u8, id: u8, now: ObjState) {
     let .Some(slot) = w.slot(area, id) else { return }
-    g.set_visible(w, area, slot, visible, destroyed)
-    if visible {
+    g.set_state(w, area, slot, now)
+    if !now.invisible {
         // Counts as an appearance even if the object was visible.
         g.settle = true
         let p = Place { area: area, id: id }
@@ -286,7 +286,7 @@ fn Game.change_object(mut g: Game, w: World, area: u8, id: u8, visible: bool, de
 fn Game.destroy_object(mut g: Game, w: World, area: u8, id: u8) {
     let .Some(slot) = w.slot(area, id) else { return }
     if w.objects[slot].source.obj_type == SENSOR && !g.destroyed[slot] { g.shot_until = g.ticks }
-    g.set_visible(w, area, slot, false, true)
+    g.set_state(w, area, slot, ObjState { invisible: true, destroyed: true })
 }
 
 /// The list of objects the movement keeps to.
@@ -444,7 +444,7 @@ priv fn Game.group_step(mut g: Game, w: World, area: u8, group: u64, step: u64) 
     if (opcode & 0x08) != 0 {
         for m in w.groups[group].members {
             let destroyed = (opcode & 0x20) != 0 || g.destroyed[m.to_u64()]
-            g.set_visible(w, area, m.to_u64(), (opcode & 0x40) == 0, destroyed)
+            g.set_state(w, area, m.to_u64(), ObjState { invisible: (opcode & 0x40) != 0, destroyed: destroyed })
         }
     }
 }

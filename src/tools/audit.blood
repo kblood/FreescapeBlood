@@ -1,8 +1,8 @@
 namespace freescape.tools.audit
 
-// The headless checks of the Rust original (crates/freescape-engine/src/main.rs, the --smoke-*
-// modes), on the game files. One line per check with its numbers; detail lines only for
-// failures. The checks live in audit_spawn, audit_data and audit_smoke.
+// The headless checks of the Rust original (crates/freescape-engine/src/checks.rs, the --smoke*
+// modes), on the game files. One line per check with its numbers, and lines with details. The checks
+// live in audit_data, which reads the files, and audit_play, which plays by the rules.
 // Use: freescape.tools.audit DATA_DIR   (exit 0 when every check passes)
 
 /// The report so far, and how many checks failed.
@@ -36,15 +36,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     let .Some(g) = opened else { return 2 }
 
     let r = Report { text: std.bytes.Bytes.new(), failed: 0 }
-    check_spawn(mut r, g)
-    check_floors(mut r, g)
-    check_exec_all(mut r, g)
+    check_counts(mut r, g)
     check_messages(mut r, g)
     check_fcl_coverage(mut r, g)
     check_activate(mut r, g)
-    check_counts(mut r, g)
     check_anims(mut r, g)
-    check_smoke(mut r, g)
+    check_graph(mut r, g)
+    check_start(mut r, g)
+    check_entrances(mut r, g)
+    check_programs(mut r, g)
 
     let failed = r.failed
     r.line("audit: $failed failed")

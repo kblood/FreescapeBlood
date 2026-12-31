@@ -1,13 +1,13 @@
 namespace freescape.tools.audit
 
-// The data checks of --smoke-exec-all, --smoke-messages, --smoke-fcl-coverage, --smoke-activate,
+// The data checks of --smoke-messages, --smoke-fcl-coverage, --smoke-activate,
 // --smoke-counts and --smoke-anims: they read the game's objects and FCL programs as they are
 // in the files, without the ghost import.
 
-/// Opcodes the VM runs (the explicit arms of fcl_vm.rs).
-const VM_HANDLED: [u8; 33] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 28, 29, 30, 31, 32, 33, 34, 37, 44, 45, 46, 47]
-/// Opcodes handled outside the VM, each one documented in the original's check.
-const ELSEWHERE: [u8; 12] = [0, 21, 22, 26, 27, 35, 39, 40, 41, 42, 43, 48]
+/// Opcodes with an effect in src/rules/vm.blood.
+const VM_HANDLED: [u8; 38] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 37, 41, 42, 44, 45, 46, 47, 48]
+/// Opcodes the original does nothing with either.
+const ELSEWHERE: [u8; 7] = [0, 21, 22, 35, 39, 40, 43]
 
 /// Whether the list holds the id.
 fn holds_id(list: [u8], id: u8) -> bool {
@@ -23,41 +23,6 @@ priv fn activated(program: Vec<freescape.data.FclInstruction>) -> bool {
         if i.condition == freescape.data.Condition.Activated { return true }
     }
     false
-}
-
-/// The world a real area presents to a program: the area's objects in their default states, and
-/// the area and the global room (255) known. Every other area is unknown.
-priv fn real_world(area: u8, objects: Vec<freescape.data.FObject>) -> freescape.data.World {
-    let w = freescape.data.World.new(area)
-    w.add_area(area)
-    w.add_area(255)
-    for o in objects {
-        w.set_object(area, o.id, freescape.data.ObjState { invisible: false, destroyed: false })
-    }
-    w
-}
-
-/// --smoke-exec-all: every program of the game, under each trigger, on the area's real objects.
-/// The original catches a panic per run; here a trap stops the whole audit instead.
-fn check_exec_all(mut r: Report, g: freescape.engine.Game) {
-    let triggers: Vec<freescape.data.Condition> = [.Collided, .Shot, .Activated, .Timeout]
-    let runs = 0u64
-    let with_effect = 0u64
-    for a in g.castle.areas {
-        let .Some(objects) = freescape.data.parse_area_objects(g.db, a.offset, a.object_count) else { continue }
-        for o in objects {
-            if o.fcl_bytes.is_empty() { continue }
-            let program = freescape.data.parse_fcl(o.fcl_bytes)
-            for t in triggers {
-                runs += 1
-                let world = real_world(a.area_id, objects)
-                let state = freescape.data.FclState.new()
-                let fx = freescape.data.execute_stream(program, t, mut world, mut state)
-                if fx.executed { with_effect += 1 }
-            }
-        }
-    }
-    r.result("exec-all", "$runs program/trigger runs finished, $with_effect ran an instruction", true)
 }
 
 /// Checks the PRINT operands of one program: each must name a string or a riddle line.
@@ -89,8 +54,8 @@ fn check_messages(mut r: Report, g: freescape.engine.Game) {
             scan_prints(g, freescape.data.parse_fcl(block), "area ${a.area_id}", mut hist, mut bad)
         }
     }
-    for gi in 0u64..g.conditions.len() {
-        scan_prints(g, g.conditions[gi], "global $gi", mut hist, mut bad)
+    for gi in 0u64..g.world.global_conditions.len() {
+        scan_prints(g, g.world.global_conditions[gi].instructions, "global $gi", mut hist, mut bad)
     }
     let ids = 0u64
     let prints = 0u64
@@ -132,8 +97,8 @@ fn check_fcl_coverage(mut r: Report, g: freescape.engine.Game) {
             instrs += tally(freescape.data.parse_fcl(block), mut hist)
         }
     }
-    for block in g.conditions {
-        instrs += tally(block, mut hist)
+    for block in g.world.global_conditions {
+        instrs += tally(block.instructions, mut hist)
     }
     let unknown: Vec<str> = []
     for op in 0u64..64 {
@@ -149,7 +114,7 @@ fn check_fcl_coverage(mut r: Report, g: freescape.engine.Game) {
     }
 }
 
-/// --smoke-activate (informational): which programs run when something is shot or used.
+/// --smoke-activate: everything with a program for using it must be something the player can point at.
 fn check_activate(mut r: Report, g: freescape.engine.Game) {
     let total = 0u64
     let hittable = 0u64
@@ -168,10 +133,10 @@ fn check_activate(mut r: Report, g: freescape.engine.Game) {
             if activated(freescape.data.parse_fcl(block)) { area_blocks += 1 }
         }
     }
-    for block in g.conditions {
-        if activated(block) { global_blocks += 1 }
+    for block in g.world.global_conditions {
+        if activated(block.instructions) { global_blocks += 1 }
     }
-    r.result("activate", "$total objects with ACTIVATED programs, $hittable ray-hittable, ${total - hittable} not, $area_blocks area blocks, $global_blocks global blocks", true)
+    r.result("activate", "$total objects with ACTIVATED programs, $hittable ray-hittable, ${total - hittable} not, $area_blocks area blocks, $global_blocks global blocks", hittable == total)
 }
 
 /// --smoke-counts: the room and object totals the golden reference fixes (104 areas, 2533 raw
@@ -251,8 +216,8 @@ fn check_anims(mut r: Report, g: freescape.engine.Game) {
             }
         }
     }
-    for block in g.conditions {
-        for i in block {
+    for block in g.world.global_conditions {
+        for i in block.instructions {
             if i.opcode != 37 { continue }
             total += 1
             if !holds_id(all_groups, i.source) && !holds_id(all_children, i.source) { bad += 1 }

@@ -1,6 +1,6 @@
 namespace freescape.engine
 
-// Port of build_area_meshes in crates/freescape-engine/src/main.rs (R 1202-1495): the colours of
+// Port of area_mesh in crates/freescape-engine/src/portals/surface.rs: the colours of
 // an area, its triangles with the flat walls nudged and the outdoor ground, and the vertices the
 // host draws.
 
@@ -25,7 +25,6 @@ pub fn Play.paint(p: Play, g: Game) -> Paint {
 pub fn Play.triangles(p: Play, g: Game) -> Vec<Tri> {
     let paint = p.paint(g)
     let scale = p.level.scale
-    let shifts = p.shifts()
     // The middle of every object, mirrored in z as the triangles are: the flat walls move away from it.
     let lo: [f32; 3] = [std.f32.MAX; 3]
     let hi: [f32; 3] = [std.f32.MIN; 3]
@@ -41,11 +40,9 @@ pub fn Play.triangles(p: Play, g: Game) -> Vec<Tri> {
     let centre: [f32; 3] = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
     let out: Vec<Tri> = []
     for o in p.level.scenery {
-        // Shared scenery has no state of its own here; the file's flags decide.
-        let shown = if p.world.object(p.level.area_id, o.id) is .Some(s) { !(s.invisible || s.destroyed) } else { (o.flags & 0xA0) == 0 }
-        if !shown { continue }
+        if !p.is_shown(g, o.id) { continue }
         let first = out.len()
-        add_object(mut out, o, scale, paint, shift_of(shifts, o.id))
+        add_object(mut out, o, scale, paint, p.shift(g, o))
         // Walls that are flat in one axis would fight the wall they sit on: they move 2 cm out.
         if thin_axis(o.size) is .Some(ax) { nudge(mut out, first, ax, nudge_dir(o.pos[ax], ax, scale, centre[ax])) }
     }

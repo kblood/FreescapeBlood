@@ -1,0 +1,57 @@
+namespace freescape.data
+
+// Port of apply_spfx and spfx_lookup in crates/freescape-data/src/fcl_vm.rs: colours that a
+// script has exchanged. The virtual machine itself is in freescape.rules.
+
+@derive(Copy, Eq)
+pub struct Remap {
+    pub from: u8
+    pub to: u8
+}
+
+priv fn set_remap(mut remaps: Vec<Remap>, from: u8, to: u8) {
+    drop_remap(mut remaps, from)
+    remaps.push(Remap { from: from, to: to })
+}
+
+priv fn drop_remap(mut remaps: Vec<Remap>, from: u8) {
+    remaps.retain { r => r.from != from }
+}
+
+/// SPFX on an area's colours: (0,1) shows the under-fire background, (0,0) and (15,15)
+/// end that, any other pair is a lasting remap.
+pub fn apply_spfx(mut remaps: Vec<Remap>, usual_bg: u8, under_fire_bg: u8, src: u8, dst: u8) {
+    let from = src & 0x0F
+    let to = dst & 0x0F
+    if from == 0 && to == 1 {
+        set_remap(mut remaps, usual_bg, under_fire_bg)
+    } else if (from == 0 && to == 0) || (from == 15 && to == 15) {
+        drop_remap(mut remaps, usual_bg)
+    } else {
+        set_remap(mut remaps, from, to)
+    }
+}
+
+/// The colour to draw for `idx`; the clear colour 0 is never changed.
+pub fn spfx_lookup(remaps: Vec<Remap>, idx: u8) -> u8 {
+    if idx != 0 {
+        for r in remaps {
+            if r.from == idx { return r.to }
+        }
+    }
+    idx
+}
+
+test "colour remaps replace, end and never touch colour 0" {
+    let r: Vec<Remap> = []
+    apply_spfx(mut r, 5, 9, 0, 1)
+    assert spfx_lookup(r, 5) == 9
+    apply_spfx(mut r, 5, 9, 0, 0)
+    assert spfx_lookup(r, 5) == 5
+    apply_spfx(mut r, 5, 9, 3, 7)
+    apply_spfx(mut r, 5, 9, 3, 2)
+    assert r.len() == 1
+    assert spfx_lookup(r, 3) == 2
+    apply_spfx(mut r, 5, 9, 0, 4)
+    assert spfx_lookup(r, 0) == 0
+}

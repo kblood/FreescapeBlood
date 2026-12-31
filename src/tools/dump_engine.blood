@@ -1,7 +1,6 @@
 namespace freescape.tools
 
-// The part of the dump about src/engine: every area's triangles, boxes and pictures, and
-// what the player's rules say at random places. Numbers are written as their exact bits.
+// The part of the dump about src/engine: every area's triangles, boxes and pictures. Numbers are written as their exact bits.
 
 fn Out.f32(mut o: Out, v: f32) {
     // + 0.0 makes minus zero and zero the same.
@@ -43,31 +42,17 @@ fn Rng.spread(mut r: Rng, half: u64) -> f32 { (r.next() % (half * 32)).to_f32() 
 
 fn Out.engine(mut o: Out, g: freescape.engine.Game) {
     let rng = Rng { state: 0x0FEDCBA987654321 }
-    let world = freescape.data.World.new(1)
-    g.start_states(mut world)
     let plain = freescape.engine.Paint { color_map: g.castle.color_map.clone() }
     for a in g.castle.areas {
         let .Some(l) = g.level(a.area_id) else { return }
         o.word("level")
         o.int(l.area_id.to_i64())
         o.word(l.name)
-        o.f32(l.floor_y)
         o.f32s(l.sky)
-        o.f32s(l.usual_bg)
         o.f32s(l.under_fire_bg)
         o.end()
-        o.solids("collider", l.colliders)
-        o.solids("support", l.supports)
         o.solids("volume", l.volumes)
-        for t in l.targets {
-            o.word("target")
-            o.f32s(t.solid.lo)
-            o.f32s(t.solid.hi)
-            o.f32(t.size)
-            o.bytes(if t.doorway { "doorway" } else { "plain" }, t.faces)
-            o.end()
-        }
-        let tris = by_colour(l.triangles(world, plain))
+        let tris = by_colour(l.triangles(plain))
         o.triangles("tri", tris)
 
         // The same objects with dithering, remapped colours and moved.
@@ -80,30 +65,12 @@ fn Out.engine(mut o: Out, g: freescape.engine.Game) {
         o.triangles("odd", by_colour(moved))
 
         let middle = l.middle()
-        for e in 0u64..256 {
-            let from: [f32; 3] = [rng.spread(60), rng.spread(20), rng.spread(60)]
-            o.word("arrive")
-            o.f32s(g.arrive(l, e.to_u8(), from))
-            o.end()
-        }
         for _ in 0u64..if l.volumes.is_empty() { 0u64 } else { 200 } {
-            // Beside or inside one object, looking at another.
+            // Beside or inside an object.
             let near = l.volumes[rng.next() % l.volumes.len()]
-            let there = l.volumes[rng.next() % l.volumes.len()]
             let p: [f32; 3] = [near.lo[0] + rng.spread(3), near.lo[1] + rng.spread(3), near.lo[2] + rng.spread(3)]
             o.word("at")
-            for step in [freescape.engine.NO_STEP, p[1] + freescape.engine.STEP_UP] {
-                o.int(if freescape.engine.blocked_by(l.colliders, p[1], p[0], p[2], 5.0, step) is .Some(id) { id.to_i64() } else { -1 })
-            }
-            o.f32s(freescape.engine.push_out(l.colliders, p))
-            o.f32s(freescape.engine.separate_from_walls(l.colliders, p, 0.094))
-            let dir: [f32; 3] = [0.0; 3]
-            for k in 0u64..3 { dir[k] = (there.lo[k] + there.hi[k]) * 0.5 - p[k] }
-            if freescape.engine.aim(l.targets, world, l.area_id, p, dir, 256.0) is .Some(h) {
-                o.word("hit")
-                o.int(h.id.to_i64())
-                o.f32(h.distance)
-            }
+            o.f32s(freescape.engine.separate_from_walls(l.volumes, p, 0.094))
             o.end()
         }
 

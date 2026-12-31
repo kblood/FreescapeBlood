@@ -2,11 +2,9 @@ namespace freescape.tools
 
 // Writes everything the data modules read from the game files, one fact a line.
 // tools/rust-dump writes the same text from FreescapeBevy; tools/parity.sh compares them.
-// Use: freescape-dump DATA_DIR OUT_FILE [ROUND]; with a ROUND, 0 or 1, it writes random play instead.
-
-/// Opcodes for the structured programs, and how many argument bytes each has.
-const STRUCTURE: [u8; 20] = [11, 14, 30, 31, 32, 33, 46, 47, 44, 45, 44, 45, 45, 45, 45, 12, 29, 9, 34, 5]
-const STRUCTURE_ARGS: [u8; 20] = [2, 2, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+// Use: freescape-dump DATA_DIR OUT_FILE [PART...]. Without a PART the data, geometry and pictures;
+// a number: random play of the whole game; rNUMBER: random play on the rules alone;
+// "route FILE...": saved routes on the rules.
 
 struct Out {
     text: std.bytes.Bytes
@@ -52,72 +50,6 @@ fn Out.program(mut o: Out, name: str, program: Vec<freescape.data.FclInstruction
         o.int(i.source.to_i64())
         o.int(i.destination.to_i64())
         o.int(i.additional.to_i64())
-        o.end()
-    }
-}
-
-/// Runs a program under each trigger from a fresh start and writes all that changed.
-fn Out.runs(mut o: Out, program: Vec<freescape.data.FclInstruction>, mut world: freescape.data.World, mut rng: Rng) {
-    let triggers: Vec<freescape.data.Condition> = [.Collided, .Timeout, .Shot, .Activated]
-    for t in triggers {
-        let s = freescape.data.FclState.new()
-        for b in 0u64..33 { s.bits[b] = (rng.next() % 2).to_u8() }
-        for v in 0u64..256 { s.vars[v] = (rng.next() % 300).to_i32() - 20 }
-        s.score = s.vars[61]
-        s.energy = (rng.next() % 101).to_i32()
-        s.shield = (rng.next() % 25).to_i32()
-        // Small counts make the VARNOTEQ conditions come out both ways.
-        if rng.next() % 2 == 0 { for v in 0u64..256 { s.vars[v] = s.vars[v] % 3 } }
-        let before = s.vars.clone()
-        let fx = freescape.data.execute_stream(program, t, mut world, mut s)
-        o.word("run")
-        o.word(t.name())
-        o.int(if fx.executed { 1 } else { 0 })
-        o.int(s.score.to_i64())
-        o.int(s.energy.to_i64())
-        o.int(s.shield.to_i64())
-        o.bytes("bits", s.bits)
-        o.word("vars")
-        for v in 0u64..256 {
-            if s.vars[v] != before[v] {
-                o.int(v.to_i64())
-                o.int(s.vars[v].to_i64())
-            }
-        }
-        o.bytes("print", s.printed)
-        o.word("goto")
-        for g in s.gotos {
-            o.int(g.area.to_i64())
-            o.int(g.id.to_i64())
-        }
-        if s.cinematic is .Some(c) {
-            o.word("cinematic")
-            o.int(c.trailing_from.to_i64())
-            for g in c.steps {
-                o.int(g.area.to_i64())
-                o.int(g.id.to_i64())
-            }
-        }
-        o.word("mutated")
-        for m in fx.mutated {
-            o.int(m.area.to_i64())
-            o.int(m.id.to_i64())
-            if world.object(m.area, m.id) is .Some(x) {
-                o.int(if x.invisible { 1 } else { 0 })
-                o.int(if x.destroyed { 1 } else { 0 })
-            }
-        }
-        o.word("sounds")
-        for x in fx.sounds {
-            o.int(x.id.to_i64())
-            o.int(if x.sync { 1 } else { 0 })
-        }
-        o.bytes("anims", fx.anims)
-        o.word("spfx")
-        for x in fx.spfx {
-            o.int(x.from.to_i64())
-            o.int(x.to.to_i64())
-        }
         o.end()
     }
 }
@@ -190,7 +122,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
     }
     if args.len() > 2 {
         if freescape.engine.Game.open(std.sys.Fs.read("$dir/CMEDF")?, std.sys.Fs.read("$dir/CMLE")?)? is .Some(g) {
-            o.plays(g, if args[2] == "0" { 0 } else { 1 })
+            o.plays(g, std.num.parse_i64(args[2])?.to_u64())
         }
         std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move o.text))?
         return 0
@@ -241,15 +173,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
     for c in 0u8..16 { o.int(freescape.data.map_ega_color(castle.color_map, c).to_i64()) }
     o.end()
 
-    let world = freescape.data.World.new(castle.start_area)
     let lists: Vec<Vec<freescape.data.FObject>> = []
     let pool: Vec<freescape.data.FObject> = []
     for a in castle.areas {
         let .Some(objects) = freescape.data.parse_area_objects(db, a.offset, a.object_count) else { return 1 }
-        world.add_area(a.area_id)
-        for x in objects {
-            world.set_object(a.area_id, x.id, freescape.data.ObjState { invisible: x.initially_invisible() })
-        }
         if a.area_id == 255 { pool = objects.clone() }
         lists.push(objects)
     }
@@ -260,7 +187,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
     let rng = Rng { state: 0x123456789ABCDEF0 }
     for n in 0..castle.areas.len() {
         let a = castle.areas[n]
-        world.current_area = a.area_id
         o.word("area")
         o.int(a.offset.to_i64())
         o.int(a.c_ptr.to_i64())
@@ -272,11 +198,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
         o.end()
         for x in lists[n] {
             o.object(x, a.scale)
-            if x.obj_type != 15 {
-                let program = freescape.data.parse_fcl(x.fcl_bytes)
-                o.program("fcl", program)
-                if !program.is_empty() { o.runs(program, mut world, mut rng) }
-            }
+            if x.obj_type != 15 { o.program("fcl", freescape.data.parse_fcl(x.fcl_bytes)) }
         }
         for c in freescape.data.object_connections(lists[n]) {
             o.bytes("connection", [c.object_id, c.target_area, c.target_entrance])
@@ -295,15 +217,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
         o.bytes("ghosts", ids_of(haunted))
         o.end()
         for block in freescape.data.parse_area_conditions(db, a.offset, a.c_ptr) {
-            let program = freescape.data.parse_fcl(block)
-            o.program("condition", program)
-            o.runs(program, mut world, mut rng)
+            o.program("condition", freescape.data.parse_fcl(block))
         }
     }
     for block in freescape.data.parse_global_conditions(db) {
-        let program = freescape.data.parse_fcl(block)
-        o.program("global", program)
-        o.runs(program, mut world, mut rng)
+        o.program("global", freescape.data.parse_fcl(block))
     }
 
     // Random programs reach what the game's own do not.
@@ -314,23 +232,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, s
             bytes.push(first.to_u8())
             for _ in 0..rng.next() % 3 { bytes.push(rng.next().to_u8()) }
         }
-        world.current_area = castle.areas[rng.next() % castle.areas.len()].area_id
-        let program = freescape.data.parse_fcl(bytes)
         o.bytes("random", bytes)
         o.end()
-        o.program("fcl", program)
-        o.runs(program, mut world, mut rng)
-    }
-    // Whole instructions, most of them conditions, ELSE and ENDIF: nested regions.
-    for _ in 0u64..3000 {
-        let bytes: Vec<u8> = []
-        for _ in 0..4 + rng.next() % 24 {
-            let pick = rng.next() % STRUCTURE.len()
-            bytes.push(STRUCTURE[pick])
-            for _ in 0..STRUCTURE_ARGS[pick].to_u64() { bytes.push((rng.next() % 40).to_u8()) }
-        }
-        world.current_area = castle.areas[rng.next() % castle.areas.len()].area_id
-        o.runs(freescape.data.parse_fcl(bytes), mut world, mut rng)
+        o.program("fcl", freescape.data.parse_fcl(bytes))
     }
 
     // Every colour pair in turn on one table, and every PRINT number.

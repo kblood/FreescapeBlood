@@ -1,59 +1,23 @@
 namespace freescape.engine
 
-// The game in progress. This file holds the types all parts share; the rules lie in
-// messages, rules, streams, groups, player and scene.
+// Port of crates/freescape-engine/src/play.rs: the game in progress. freescape.rules decides
+// everything that happens; this file is the only place that acts on it.
+//
+// Time runs in steps of one tick of the original clock whatever the frame rate, so the same input
+// gives the same game at 30 and at 120 frames a second. The eyes are drawn between two ticks.
+//
+// Coordinates: the rules use world units (32 to a metre here) with z the other way round, and
+// degrees with 0 along x; the engine has yaw 0 along -z.
 
-/// What the player asks for in one step. Shoot, use, crawl and restart are true only in the
-/// step where the key goes down.
-@derive(Copy)
-pub struct Input {
-    pub forward: bool = false
-    pub back: bool = false
-    pub left: bool = false
-    pub right: bool = false
-    /// Mouse movement in pixels, right and down.
-    pub look: [f32; 2] = [0.0, 0.0]
-    pub shoot: bool = false
-    pub reach: bool = false
-    pub crawl: bool = false
-    pub restart: bool = false
-}
-
-pub struct Message {
-    pub text: str
-    pub seconds: f32
-}
-
-/// One animated group (type 15) of one area. It lives as long as the game does.
-pub struct GroupState {
-    pub area: u8
-    pub id: u8
-    /// The next operation; -1 = rewound or finished.
-    pub step: i32 = 0
-    pub active: bool = true
-    pub destroyed: bool = false
-    /// How far each child has moved, in metres, in the order of `children`.
-    pub moved: Vec<[f32; 3]> = []
-    /// Ids of the children that exist in the area.
-    pub children: Vec<u8> = []
-}
-
-/// An object that a group has moved.
-@derive(Copy)
-pub struct Shift {
-    pub id: u8
-    pub by: [f32; 3]
-}
-
-/// A chain of GOTOs shown one by one; then the program runs on.
-pub struct Cinematic {
-    pub steps: Vec<freescape.data.Place>
-    pub next: u64 = 0
-    pub wait: f32 = 0.0
-    pub program: Vec<freescape.data.FclInstruction>
-    pub trailing_from: u64
-    pub trigger: freescape.data.Condition
-}
+const TICK: f64 = 1.0 / 50.0
+const TICK_SECONDS: f32 = 0.02
+/// A longer frame than this, in seconds, stops the clock for the rest of it.
+const MAX_FRAME: f32 = 0.25
+/// How long each picture of a scripted flight stays, in seconds.
+const CUT_SECONDS: f32 = 0.15
+const RADIANS: f32 = std.f32.PI / 180.0
+/// Rust's own rounding of 180 / pi, one bit from what the division gives.
+const DEGREES: f32 = 57.29578
 
 /// The streak of a shot.
 @derive(Copy)
@@ -64,54 +28,70 @@ pub struct Tracer {
     pub remaining: f32
 }
 
-@derive(Copy, Eq)
-pub enum Ending {
-    Playing
-    Won
-    Lost
+/// One picture of a scripted flight through the castle: several GOTOs with REDRAWs between them.
+@derive(Copy)
+priv struct Cut {
+    area: u8
+    eyes: [f32; 3]
+    /// Yaw and pitch in radians.
+    view: [f32; 2]
+    seconds: f32
+}
+
+/// What the player does in one frame.
+@derive(Copy)
+struct Act {
+    /// Where the player looks: yaw and pitch in radians.
+    view: [f32; 2]
+    /// Relative to the view: right and forward. Length 1 is the full speed of the gait.
+    walk: [f32; 2] = [0.0, 0.0]
+    gait: Option<freescape.rules.Gait> = .None
+    activate: bool = false
+    shoot: bool = false
+}
+
+/// What `Play.advance` did.
+@derive(Copy)
+struct Advanced {
+    /// The rules turned the view.
+    turned: bool = false
+    shot: bool = false
 }
 
 pub struct Play {
-    pub state: freescape.data.FclState
-    pub world: freescape.data.World
+    pub game: freescape.rules.Game
+    /// Seconds of the next tick that have passed.
+    clock: f64 = 0.0
+    /// The eyes one tick ago, in world units.
+    from: [f32; 3]
+    /// A step was begun that the rules have not been told the end of.
+    walking: bool = false
+    /// What happened and has not been reported yet.
+    events: Vec<freescape.rules.GameEvent> = []
+    cuts: Vec<Cut> = []
+    /// `put` has turned the player, which has not been shown yet.
+    turned: bool = false
+
+    /// The area in view, and what is seen of it: per object of `scenery`, whether it is there and
+    /// where.
     pub level: Level
+    seen: Vec<[u8; 4]> = []
     /// Colour remaps (SPFX) by area id, 256 lists.
     pub remaps: Vec<Vec<freescape.data.Remap>>
-    pub groups: Vec<GroupState> = []
     /// The eye. Yaw and pitch are radians: yaw 0 looks along -z, more turns towards -x.
     pub pos: [f32; 3] = [0.0, 0.0, 0.0]
     pub yaw: f32 = 0.0
     pub pitch: f32 = 0.0
-    pub crawling: bool = false
-    pub ending: Ending = .Playing
-
-    pub message: Message = Message { text: "", seconds: 0.0 }
-    /// Messages that wait, at most 4.
-    pub waiting: Vec<Message> = []
-
-    pub goto: Option<freescape.data.Place> = .None
-    pub cinematic: Option<Cinematic> = .None
-
-    pub keys: Vec<u8> = []
-    pub spirits_meter: i32 = 32
-    pub last_minute_half: i64 = 9223372036854775807
-    pub countdown: i64 = 2147483639
-    pub countdown_part: f32 = 0.0
-
-    pub group_part: f32 = 0.0
-    pub sensor_part: f32 = 0.0
-    pub timeout_part: f32 = 0.0
-    /// A live sensor haunts the area.
+    /// A ghost haunts the area.
     pub under_fire: bool = false
-    pub creature_started: bool = false
 
-    pub last_collided: Option<u8> = .None
-    /// Volumes the player is inside, sorted by id.
-    pub inside: Vec<u8> = []
-    pub standing_on: Option<u8> = .None
-
+    pub messages: Messages = Messages {}
+    /// The gait to go back to after crawling.
+    standing: freescape.rules.Gait = .Run
+    /// Clock of the rules when the player last bumped into something.
+    bumped: u32 = 0
     /// Seconds played: drives the shaking of haunted areas.
-    pub clock: f32 = 0.0
+    pub time: f32 = 0.0
     pub tracers: Vec<Tracer> = []
     /// Seconds left of the crosshair's flash.
     pub flash: f32 = 0.0
@@ -122,4 +102,293 @@ pub struct Play {
     /// still ringing first.
     pub sounds: Vec<u8> = []
     pub hush: bool = false
+}
+
+priv fn metres_of(p: [f32; 3]) -> [f32; 3] { [p[0] / 32.0, p[1] / 32.0, -p[2] / 32.0] }
+
+fn world_of(p: [f32; 3]) -> [f32; 3] { [p[0] * 32.0, p[1] * 32.0, -p[2] * 32.0] }
+
+/// Degrees between -180 and 180.
+priv fn norm180(degrees: f32) -> f32 {
+    let d = degrees % 360.0
+    if d > 180.0 { d -= 360.0 }
+    if d <= -180.0 { d += 360.0 }
+    d
+}
+
+/// Yaw and pitch of the rules, in degrees, as the engine's radians.
+priv fn to_view(angles: [f32; 2]) -> [f32; 2] { [norm180(angles[0] - 90.0) * RADIANS, angles[1] * RADIANS] }
+
+/// The eyes, and the area they are in, before something is done.
+@derive(Copy)
+priv struct Before {
+    area: u8
+    eyes: [f32; 3]
+}
+
+/// A new game at the start of the castle.
+pub fn Play.new(g: Game) -> Option<Play> {
+    let game = freescape.rules.Game.new(g.world, false)
+    let .Some(level) = g.level(game.area_id(g.world)) else { return .None }
+    let from = game.position
+    let events = game.events.clone()
+    let p = Play { game: game, from: from, events: events, level: level, remaps: Vec.filled<Vec<freescape.data.Remap>>(256, []) }
+    p.find_cuts(g)
+    p.show(g, true)
+    .Some(p)
+}
+
+/// The game begins again.
+fn Play.restart(mut p: Play, g: Game) {
+    p.game = freescape.rules.Game.new(g.world, false)
+    p.events = p.game.events.clone()
+    p.from = p.game.position
+    p.clock = 0.0
+    p.walking = false
+    p.cuts.clear()
+    p.messages.clear()
+    p.bumped = 0
+    p.remaps = Vec.filled<Vec<freescape.data.Remap>>(256, [])
+    p.changed = true
+    p.follow(g, true)
+}
+
+/// The game waits for a scripted flight.
+pub fn Play.in_cut(p: Play) -> bool { !p.cuts.is_empty() }
+
+/// The eyes now: between the last two ticks.
+priv fn Play.eyes(p: Play) -> [f32; 3] {
+    if p.in_cut() { return p.cuts[0].eyes }
+    let share: f32 = (p.clock / TICK).clamp(0.0, 1.0).to_f32()
+    let (a, b) = (metres_of(p.from), metres_of(p.game.position))
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0u64..3 { out[i] = a[i] * (1.0 - share) + b[i] * share }
+    out
+}
+
+priv fn Play.before(p: Play, g: Game) -> Before { Before { area: p.game.area_id(g.world), eyes: p.game.position } }
+
+/// After something was done at once: the eyes follow without waiting for the next tick.
+priv fn Play.acted(mut p: Play, g: Game, was: Before) {
+    let now = p.game.position
+    let moved = was.area != p.game.area_id(g.world) || goes(p.game.events, 0)
+    p.take_events()
+    for i in 0u64..3 { p.from[i] = if moved { now[i] } else { p.from[i] + now[i] - was.eyes[i] } }
+}
+
+priv fn Play.take_events(mut p: Play) { for e in p.game.events { p.events.push(e) } }
+
+/// One frame: what the player does, then the time that passed. What cannot be done now (the game
+/// is over, a flight is shown) is ignored.
+fn Play.advance(mut p: Play, g: Game, act: Act, seconds: f32) -> Advanced {
+    if p.in_cut() {
+        p.cuts[0].seconds -= seconds.min(MAX_FRAME)
+        if p.cuts[0].seconds <= 0.0 { if (try p.cuts.remove(0)).ok() is .Some(_) {} }
+        return Advanced { turned: !p.in_cut() }
+    }
+    if p.game.ending.is_some() { return Advanced {} }
+    let put = p.turned
+    let begun = p.events.len()
+    if !put { p.game.look((act.view[0] * DEGREES + 90.0).rem_euclid(360.0), act.view[1] * DEGREES) }
+    let looked: [f32; 2] = [p.game.yaw, p.game.pitch]
+    if act.gait is .Some(gait) {
+        let was = p.before(g)
+        p.game.set_gait(g.world, gait)
+        p.acted(g, was)
+    }
+    if act.activate {
+        let was = p.before(g)
+        p.game.activate(g.world)
+        p.acted(g, was)
+    }
+    let shoots = act.shoot && p.game.ready_to_shoot()
+    if shoots {
+        let was = p.before(g)
+        p.game.shoot(g.world)
+        p.acted(g, was)
+    }
+    let turned = put || p.game.yaw != looked[0] || p.game.pitch != looked[1]
+    if is_flight(p.events, begun) { return Advanced { turned: turned, shot: shoots } }
+    p.clock += seconds.clamp(0.0, MAX_FRAME).to_f64()
+    while p.clock >= TICK - 0.000001 {
+        p.clock = (p.clock - TICK).max(0.0)
+        looked = [p.game.yaw, p.game.pitch]
+        let first = p.events.len()
+        p.tick(g, act.walk)
+        turned = turned || p.game.yaw != looked[0] || p.game.pitch != looked[1]
+        if is_flight(p.events, first) {
+            // It is shown before the game goes on, whatever the frame rate.
+            p.clock = 0.0
+            break
+        }
+    }
+    Advanced { turned: turned, shot: shoots }
+}
+
+priv fn Play.tick(mut p: Play, g: Game, walk: [f32; 2]) {
+    let first = p.events.len()
+    p.from = p.game.position
+    let area = p.game.area_id(g.world)
+    let length = (walk[0] * walk[0] + walk[1] * walk[1]).sqrt()
+    let share = length.min(1.0)
+    if share > 0.001 {
+        let angle = p.game.yaw * RADIANS
+        let (sin, cos) = (angle.sin(), angle.cos())
+        let (right, ahead) = (walk[0] / length, walk[1] / length)
+        p.game.smooth_move(g.world, [cos * ahead + sin * right, sin * ahead - cos * right], TICK_SECONDS * share)
+        p.take_events()
+        p.walking = true
+    } else if p.walking {
+        p.game.smooth_move(g.world, [0.0, 0.0], TICK_SECONDS)
+        p.take_events()
+        p.walking = false
+    }
+    p.game.pass_ticks(g.world, 1)
+    p.take_events()
+    if area != p.game.area_id(g.world) || goes(p.events, first) { p.from = p.game.position }
+}
+
+/// The pictures of a flight: the places of all GOTOs but the last, when the script draws between
+/// them. They are only shown, the rules are past them already.
+priv fn Play.find_cuts(mut p: Play, g: Game) {
+    if !is_flight(p.events, 0) || p.in_cut() { return }
+    let left = 0u64
+    for e in p.events { if e is .Goto { .. } { left += 1 } }
+    let place: Option<Cut> = .None
+    let eyes = p.from
+    for e in p.events {
+        let seconds: f32 = match e {
+            .Goto { area, entrance } => {
+                left -= 1
+                let origin: [u8; 3] = [255; 3]
+                let turn: [u8; 3] = [255; 3]
+                if g.world.entrance(area, entrance) is .Some(o) {
+                    origin = o.origin
+                    turn = o.turn
+                }
+                let scale = g.world.scale(area)
+                eyes = freescape.rules.to_world(freescape.rules.enter_area(origin, eyes, 1, scale).position, scale)
+                let view = to_view([p.game.yaw, p.game.pitch])
+                if place is .Some(c) { view = c.view }
+                if freescape.rules.turned_by(turn) is .Some(angles) { view = to_view(angles) }
+                place = .Some(Cut { area: area, eyes: metres_of(eyes), view: view, seconds: 0.0 })
+                0.0
+            }
+            .Redraw => CUT_SECONDS
+            .Delay(ticks) => ticks.to_f32() * TICK_SECONDS
+            _ => 0.0
+        }
+        if e is .Goto { .. } || left == 0 || !is_picture(e) { continue }
+        if place is .Some(c) { p.cuts.push(Cut { area: c.area, eyes: c.eyes, view: c.view, seconds: seconds }) }
+    }
+}
+
+/// Puts the player somewhere, past all rules. For checks and pictures. `eyes` in metres.
+pub fn Play.put(mut p: Play, g: Game, area: u8, entrance: u8, eyes: Option<[f32; 3]>) {
+    p.cuts.clear()
+    let was = p.before(g)
+    p.game.goto(g.world, area, entrance)
+    p.acted(g, was)
+    if eyes is .Some(at) { p.game.put(world_of(at)) }
+    p.turned = true
+    p.from = p.game.position
+    p.follow(g, true)
+}
+
+/// Brings the picture of the game up to date after something was done in it.
+fn Play.follow(mut p: Play, g: Game, turned: bool) {
+    p.find_cuts(g)
+    let events = std.mem.take(mut p.events)
+    p.report(g, events)
+    let both = p.turned || turned
+    p.turned = false
+    p.show(g, both)
+}
+
+/// Copies what is drawn from the rules.
+priv fn Play.show(mut p: Play, g: Game, turned: bool) {
+    let here = if p.in_cut() { p.cuts[0].area } else { p.game.area_id(g.world) }
+    if p.level.area_id != here {
+        if g.level(here) is .Some(l) { p.level = l }
+        p.changed = true
+    }
+    p.under_fire = p.game.ending.is_none() && p.game.ghost_in_area(g.world)
+    p.pos = p.eyes()
+    if p.in_cut() {
+        p.yaw = p.cuts[0].view[0]
+        p.pitch = p.cuts[0].view[1]
+    } else if turned {
+        let view = to_view([p.game.yaw, p.game.pitch])
+        p.yaw = view[0]
+        p.pitch = view[1]
+    }
+    let seen: Vec<[u8; 4]> = Vec.with_capacity(p.level.scenery.len())
+    for o in p.level.scenery {
+        let at = p.game.origin(g.world, here, o.id) ?? o.pos
+        seen.push([if p.is_shown(g, o.id) { 1 } else { 0 }, at[0], at[1], at[2]])
+    }
+    if seen != p.seen {
+        p.seen = seen
+        p.changed = true
+    }
+}
+
+/// Whether an object of the area in view is there. What the rules do not know always is.
+pub fn Play.is_shown(p: Play, g: Game, id: u8) -> bool {
+    if p.game.object_state(g.world, p.level.area_id, id) is .Some(s) { !(s.invisible || s.destroyed) } else { true }
+}
+
+/// How far a group has moved an object of the area in view, in metres.
+pub fn Play.shift(p: Play, g: Game, o: freescape.data.FObject) -> [f32; 3] {
+    let by: [f32; 3] = [0.0; 3]
+    let .Some(now) = p.game.origin(g.world, p.level.area_id, o.id) else { return by }
+    let scale = g.world.scale(p.level.area_id).to_f32()
+    for a in 0u64..3 { by[a] = (now[a].to_f32() - o.pos[a].to_f32()) / scale }
+    by[2] = -by[2]
+    by
+}
+
+/// Whether an event shows a new picture in the middle of a script.
+priv fn is_picture(e: freescape.rules.GameEvent) -> bool {
+    match e {
+        .Redraw | .Delay(_) => true
+        _ => false
+    }
+}
+
+/// Whether there is a GOTO among the events, from `first` on.
+priv fn goes(events: Vec<freescape.rules.GameEvent>, first: u64) -> bool {
+    for i in first..events.len() { if events[i] is .Goto { .. } { return true } }
+    false
+}
+
+/// Several GOTOs with a picture between them.
+priv fn is_flight(events: Vec<freescape.rules.GameEvent>, first: u64) -> bool {
+    let (gone, drawn) = (false, false)
+    for i in first..events.len() {
+        if events[i] is .Goto { .. } {
+            if drawn { return true }
+            gone = true
+        } else if gone && is_picture(events[i]) {
+            drawn = true
+        }
+    }
+    false
+}
+
+test "a flight is several GOTOs with a picture between them" {
+    let go: freescape.rules.GameEvent = .Goto { area: 2, entrance: 1 }
+    assert is_flight([go, .Redraw, go], 0)
+    assert is_flight([go, .Bump, .Delay(5), go], 0)
+    assert !is_flight([go, .Redraw, go], 1)
+    assert !is_flight([.Redraw, go, go], 0)
+    assert !is_flight([go, go, .Redraw], 0)
+}
+
+test "the rules look along x where the engine looks along -z" {
+    assert to_view([90.0, 0.0]) == [0.0f32, 0.0]
+    assert to_view([0.0, 0.0])[0] == -90.0 * RADIANS
+    assert to_view([350.0, 0.0])[0] == -100.0 * RADIANS
+    assert norm180(270.0) == -90.0 && norm180(180.0) == 180.0 && norm180(-180.0) == 180.0
+    assert metres_of(world_of([1.0, 2.0, -3.0])) == [1.0f32, 2.0, -3.0]
 }
