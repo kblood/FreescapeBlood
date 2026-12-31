@@ -1,0 +1,437 @@
+namespace freescape.rules
+
+// Port of the first part of crates/freescape-data/src/rules.rs: what the database says about
+// the castle. It is read once and never changes; `Game` holds what does.
+
+/// Entering this area wins the game.
+pub const WIN_AREA: u8 = 74
+/// No object, group or area.
+const NONE: u16 = 65535
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+/// a + b * k
+fn mad(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalized(a: [f32; 3]) -> [f32; 3] {
+    let length = dot(a, a).sqrt()
+    if length > 0.0 { [a[0] / length, a[1] / length, a[2] / length] } else { a }
+}
+
+@derive(Copy, Eq)
+struct Bounds {
+    lo: [f32; 3]
+    hi: [f32; 3]
+}
+
+fn Bounds.at(p: [f32; 3]) -> Bounds { Bounds { lo: p, hi: p } }
+
+fn Bounds.include(mut b: Bounds, p: [f32; 3]) {
+    for a in 0u64..3 {
+        b.lo[a] = b.lo[a].min(p[a])
+        b.hi[a] = b.hi[a].max(p[a])
+    }
+}
+
+fn Bounds.of(a: [f32; 3], b: [f32; 3]) -> Bounds {
+    let out = Bounds.at(a)
+    out.include(b)
+    out
+}
+
+fn Bounds.moved(b: Bounds, by: [f32; 3]) -> Bounds { Bounds { lo: mad(b.lo, by, 1.0), hi: mad(b.hi, by, 1.0) } }
+
+/// Boxes that only touch do not collide.
+fn Bounds.collides(b: Bounds, o: Bounds) -> bool {
+    for a in 0u64..3 {
+        if !(b.hi[a] > o.lo[a] && b.lo[a] < o.hi[a]) { return false }
+    }
+    true
+}
+
+/// The largest projection on `axis`.
+fn Bounds.reach(b: Bounds, axis: [f32; 3]) -> f32 {
+    let sum: f32 = 0.0
+    for a in 0u64..3 { sum += axis[a] * (if axis[a] >= 0.0 { b.hi[a] } else { b.lo[a] }) }
+    sum
+}
+
+/// The two ends of a line.
+@derive(Copy, Eq)
+struct Segment {
+    a: [f32; 3]
+    b: [f32; 3]
+}
+
+pub struct WorldObject {
+    pub source: freescape.data.FObject
+    pub code: Code = Code {}
+    /// As the movement sees it, at its first place. `.None` for groups.
+    cell: Option<CellObject> = .None
+    /// Actual bounds, `.None` for sensors and groups.
+    bounds: Option<Bounds> = .None
+    /// Header bounds, which the painter sorts by.
+    sort_bounds: Bounds
+    line: Option<Segment> = .None
+    /// A line along no axis.
+    slanted: bool = false
+    transparent: bool = false
+    /// Index into the origins of a `Game`, for members of a group.
+    member: u16 = NONE
+    /// The group that STARTANIM on this object starts.
+    group: u16 = NONE
+}
+
+struct GroupStep {
+    opcode: u8
+    to: [u8; 3]
+    code: Code
+}
+
+struct GroupData {
+    object: u16
+    /// Objects in link order; the first one goes where the step says.
+    members: Vec<u16>
+    origins: Vec<[u8; 3]>
+    steps: Vec<GroupStep>
+}
+
+@derive(Copy)
+pub struct Entrance {
+    pub id: u8
+    pub origin: [u8; 3]
+    /// Pitch, yaw and roll in steps of 5 degrees, or three times 255.
+    pub turn: [u8; 3]
+}
+
+pub struct AreaData {
+    pub id: u8
+    pub scale: i32
+    /// Object index by id.
+    slots: Vec<u16>
+    /// Movement order: the area's objects, then global ones.
+    pub moving: Vec<u16> = []
+    /// Drawing order before it is sorted.
+    drawable: Vec<u16> = []
+    sensors: Vec<u16> = []
+    groups: Vec<u16> = []
+    entrances: Vec<Entrance> = []
+    pub conditions: Vec<Code> = []
+}
+
+/// Areas 1 and 2: open, with a floor that is not in the database.
+fn AreaData.outside(a: AreaData) -> bool { a.id == 1 || a.id == 2 }
+
+priv struct EntranceCode {
+    id: u8
+    code: Code
+}
+
+pub struct World {
+    pub areas: Vec<AreaData> = []
+    area_index: Vec<u16>
+    pub objects: Vec<WorldObject> = []
+    groups: Vec<GroupData> = []
+    member_origins: Vec<[u8; 3]> = []
+    pub global_conditions: Vec<Code> = []
+    /// The entrances of area 255 that have code of their own to EXECUTE.
+    global_entrances: Vec<EntranceCode> = []
+    pub start_area: u8
+    pub start_entrance: u8
+}
+
+priv fn place_in(mut table: Vec<u16>, id: u8) {
+    let mask = table.len() - 1
+    let at = id.to_u64() & mask
+    let perturb = id.to_u64()
+    while table[at] != NONE {
+        at = (5 * at + perturb + 1) & mask
+        perturb = perturb >> 5
+    }
+    table[at] = id.to_u16()
+}
+
+/// The order in which ScummVM's hash map gives back ids put in in this order (common/hashmap.h).
+/// The links of a group follow it.
+priv fn hash_map_order(ids: Vec<u8>) -> Vec<u8> {
+    let table: Vec<u16> = Vec.filled<u16>(16, NONE)
+    for i in 0..ids.len() {
+        place_in(mut table, ids[i])
+        if (i + 1) * 3 > table.len() * 2 {
+            let larger: Vec<u16> = Vec.filled<u16>(table.len() * (if table.len() < 500 { 4 } else { 2 }), NONE)
+            for id in table { if id != NONE { place_in(mut larger, id.to_u8()) } }
+            table = larger
+        }
+    }
+    let out: Vec<u8> = []
+    for id in table { if id != NONE { out.push(id.to_u8()) } }
+    out
+}
+
+priv fn world3(raw: [u8; 3], scale: i32) -> [f32; 3] {
+    [world_of(raw[0], scale), world_of(raw[1], scale), world_of(raw[2], scale)]
+}
+
+priv fn world_of(raw: u8, scale: i32) -> f32 { 32.0 * raw.to_f32() / scale.to_f32() }
+
+pub fn WorldObject.new(source: freescape.data.FObject, scale: i32, global: bool) -> WorldObject {
+    let origin = world3(source.pos, scale)
+    let size = world3(source.size, scale)
+    let end = mad(origin, size, 1.0)
+    let cell = CellObject.of(source, global)
+    let kind = if cell is .Some(c) { c.obj_type } else { GROUP }
+    let points: Vec<[f32; 3]> = []
+    for p in 0..source.ordinates.len() / 3 {
+        points.push(world3([source.ordinates[3 * p], source.ordinates[3 * p + 1], source.ordinates[3 * p + 2]], scale))
+    }
+    // A rectangle with two flat axes is a line.
+    let flat: u64 = 0
+    for s in source.size { if s == 0 { flat += 1 } }
+    let line: Option<Segment> = .None
+    if kind == RECTANGLE && flat >= 2 { line = .Some(Segment { a: origin, b: end }) }
+    if kind == LINE && points.len() == 2 { line = .Some(Segment { a: points[0], b: points[1] }) }
+    let slanted = false
+    if line is .Some(l) {
+        let same: u64 = 0
+        for i in 0u64..3 { if l.a[i] == l.b[i] { same += 1 } }
+        slanted = same < 2
+    }
+    let transparent = !source.colors.is_empty()
+    for c in source.colors { if c != 0 { transparent = false } }
+    WorldObject {
+        code: if cell.is_some() { Code.parse(source.fcl_bytes) } else { Code {} }
+        cell: cell
+        bounds: actual_bounds(kind, source, scale, points, line)
+        sort_bounds: Bounds.of(origin, end)
+        line: line
+        slanted: slanted
+        transparent: transparent
+        source: source.clone()
+    }
+}
+
+/// ScummVM's GeometricObject::computeBoundingBox.
+priv fn actual_bounds(kind: u8, source: freescape.data.FObject, scale: i32, points: Vec<[f32; 3]>, line: Option<Segment>) -> Option<Bounds> {
+    let origin = world3(source.pos, scale)
+    let size = world3(source.size, scale)
+    if line is .Some(l) {
+        // Two units thick on the axes the header says are flat.
+        let pad: [f32; 3] = [0.0, 0.0, 0.0]
+        let flat: [bool; 3] = [source.size[0] == 0, source.size[1] == 0, source.size[2] == 0]
+        if flat[0] && flat[1] { pad = [2.0, 2.0, 0.0] }
+        else if flat[0] && flat[2] { pad = [2.0, 0.0, 2.0] }
+        else if flat[1] && flat[2] { pad = [0.0, 2.0, 2.0] }
+        let b = Bounds.of(l.a, l.b)
+        b.include(mad(l.a, pad, 1.0))
+        b.include(mad(l.b, pad, 1.0))
+        return .Some(b)
+    }
+    if kind == CUBE || kind == RECTANGLE { return .Some(Bounds.of(origin, mad(origin, size, 1.0))) }
+    if kind >= 11 && kind <= 14 && !points.is_empty() {
+        let b = Bounds.at(points[0])
+        for p in points { b.include(p) }
+        return .Some(b)
+    }
+    if kind < 4 || kind > 9 || source.ordinates.len() != 4 { return .None }
+    // A pyramid: the axis from the base to the top, the axes of the first and second ordinate of
+    // each corner of the top, and whether the base is at the far side.
+    let axis = (kind.to_u64() - 4) / 2
+    let u: u64 = if axis == 0 { 1 } else { 0 }
+    let v: u64 = if axis == 2 { 1 } else { 2 }
+    let base: f32 = if (kind & 1) == 1 { size[axis] } else { 0.0 }
+    let out: Option<Bounds> = .None
+    for corner in 0u64..4 {
+        let p: [f32; 3] = [0.0, 0.0, 0.0]
+        p[axis] = if corner < 2 { base } else { size[axis] - base }
+        if corner == 1 {
+            p[u] = size[u]
+            p[v] = size[v]
+        } else if corner >= 2 {
+            p[u] = world_of(source.ordinates[2 * corner - 4], scale)
+            p[v] = world_of(source.ordinates[2 * corner - 3], scale)
+        }
+        let q = mad(origin, p, 1.0)
+        let b = out ?? Bounds.at(q)
+        b.include(q)
+        out = .Some(b)
+    }
+    out
+}
+
+/// Reads the decrypted database; `.None` when something is missing in it.
+pub fn World.from_decrypted(data: [u8]) -> Option<World> {
+    let .Some(db) = freescape.data.parse_dos_db(data) else { return .None }
+    let .Some(global) = db.area(255) else { return .None }
+    let .Some(pool) = freescape.data.parse_area_objects(data, global.offset, global.object_count) else { return .None }
+    let w = World {
+        area_index: Vec.filled<u16>(256, NONE)
+        start_area: db.start_area
+        start_entrance: db.start_entrance
+    }
+    for c in freescape.data.parse_global_conditions(data) { w.global_conditions.push(Code.parse(c)) }
+    for o in pool {
+        if o.obj_type == 0 { w.global_entrances.push(EntranceCode { id: o.id, code: Code.parse(o.fcl_bytes) }) }
+    }
+    for h in db.areas {
+        let .Some(local) = freescape.data.parse_area_objects(data, h.offset, h.object_count) else { return .None }
+        let conditions: Vec<Code> = []
+        for c in freescape.data.parse_area_conditions(data, h.offset, h.c_ptr) { conditions.push(Code.parse(c)) }
+        w.add_area(h.area_id, h.scale, local, pool, conditions)
+    }
+    if !w.has_area(w.start_area) || !w.has_area(WIN_AREA) { return .None }
+    .Some(w)
+}
+
+priv struct Links {
+    group: u16
+    members: Vec<u16>
+}
+
+fn World.kind(w: World, index: u16) -> u8 { w.objects[index.to_u64()].source.obj_type }
+
+/// An area with its share of area 255, whose objects are `pool`.
+pub fn World.add_area(mut w: World, id: u8, raw_scale: u8, local: Vec<freescape.data.FObject>, pool: Vec<freescape.data.FObject>, conditions: Vec<Code>) {
+    let scale: i32 = if raw_scale == 0 { 1 } else { raw_scale.to_i32() }
+    let area = AreaData { id: id, scale: scale, slots: Vec.filled<u16>(256, NONE), conditions: conditions.clone() }
+    for o in local { if o.obj_type == 0 { area.entrances.push(Entrance { id: o.id, origin: o.pos, turn: o.size }) } }
+    // Every global entrance the area lacks.
+    for o in pool {
+        if o.obj_type == 0 && area.entrance(o.id).is_none() { area.entrances.push(Entrance { id: o.id, origin: o.pos, turn: o.size }) }
+    }
+
+    let ids: Vec<u8> = []
+    for o in local {
+        if o.obj_type == 0 { continue }
+        area.slots[o.id.to_u64()] = w.objects.len().to_u16()
+        area.moving.push(w.objects.len().to_u16())
+        w.objects.push(WorldObject.new(o, scale, id == 255))
+        ids.push(o.id)
+    }
+    for i in hash_map_order(ids) { area.drawable.push(area.slots[i.to_u64()]) }
+
+    let links: Vec<Links> = []
+    let imported: Vec<u16> = []
+    if id != 255 {
+        // The area's own groups, in map order.
+        for g in area.drawable {
+            if w.kind(g) != GROUP { continue }
+            let members: Vec<u16> = []
+            for m in area.drawable {
+                if w.objects[g.to_u64()].source.child_ids.contains(w.objects[m.to_u64()].source.id) { members.push(m) }
+            }
+            links.push(Links { group: g, members: members })
+        }
+        // The listed global objects, then the ghosts that sensors want.
+        for gid in freescape.data.global_structure_ids(local) { w.import(mut area, mut imported, pool, gid) }
+        for sensor in 125u8..128 {
+            if area.slots[sensor.to_u64()] == NONE { continue }
+            for gid in freescape.data.ghost_groups(sensor) {
+                let .Some(at) = freescape.data.find_object(pool, gid) else { continue }
+                w.import(mut area, mut imported, pool, gid)
+                let members: Vec<u16> = []
+                for m in pool[at].child_ids {
+                    w.import(mut area, mut imported, pool, m)
+                    if area.slots[m.to_u64()] != NONE { members.push(area.slots[m.to_u64()]) }
+                }
+                links.push(Links { group: area.slots[gid.to_u64()], members: members })
+            }
+        }
+    }
+    for l in links { w.add_group(l.group, l.members) }
+
+    // Load order: the area's objects, then the global ones in the order of area 255.
+    let sorted = area.moving.len() + imported.len()
+    for o in pool {
+        if area.moving.len() == sorted { break }
+        for i in imported {
+            if w.objects[i.to_u64()].source.id == o.id && !area.moving.contains(i) { area.moving.push(i) }
+        }
+    }
+    for i in area.moving { if w.kind(i) == SENSOR { area.sensors.push(i) } }
+    for i in area.drawable {
+        let g = w.objects[i.to_u64()].group
+        if w.kind(i) == GROUP && g != NONE { area.groups.push(g) }
+    }
+    w.area_index[id.to_u64()] = w.areas.len().to_u16()
+    w.areas.push(area)
+}
+
+fn World.import(mut w: World, mut area: AreaData, mut imported: Vec<u16>, pool: Vec<freescape.data.FObject>, id: u8) {
+    if area.slots[id.to_u64()] != NONE { return }
+    for o in pool {
+        if o.id != id || o.obj_type == 0 { continue }
+        let index = w.objects.len().to_u16()
+        area.slots[id.to_u64()] = index
+        w.objects.push(WorldObject.new(o, area.scale, true))
+        // In front of the others.
+        let drawable: Vec<u16> = [index]
+        for d in area.drawable { drawable.push(d) }
+        area.drawable = drawable
+        imported.push(index)
+        return
+    }
+}
+
+fn World.add_group(mut w: World, object: u16, members: Vec<u16>) {
+    let index = w.groups.len().to_u16()
+    let origins: Vec<[u8; 3]> = []
+    for m in members {
+        let at = m.to_u64()
+        let origin = w.objects[at].source.pos
+        origins.push(origin)
+        // The last link counts.
+        w.objects[at].group = index
+        if w.objects[at].member == NONE {
+            w.objects[at].member = w.member_origins.len().to_u16()
+            w.member_origins.push(origin)
+        }
+    }
+    let steps: Vec<GroupStep> = []
+    for op in w.objects[object.to_u64()].source.group_ops {
+        steps.push(GroupStep { opcode: op.opcode, to: op.position, code: Code.parse(op.condition) })
+    }
+    w.objects[object.to_u64()].group = index
+    w.groups.push(GroupData { object: object, members: members.clone(), origins: origins, steps: steps })
+}
+
+pub fn World.has_area(w: World, id: u8) -> bool { w.area_index[id.to_u64()] != NONE }
+
+/// Index into `areas`; the area must be there.
+/// Where the area lies in `areas`.
+pub fn World.area_number(w: World, id: u8) -> u64 { w.area_index[id.to_u64()].to_u64() }
+
+/// Index into `objects`.
+pub fn World.slot(w: World, area: u8, id: u8) -> Option<u64> {
+    if !w.has_area(area) { return .None }
+    let slot = w.areas[w.area_number(area)].slots[id.to_u64()]
+    if slot == NONE { .None } else { .Some(slot.to_u64()) }
+}
+
+/// 1 for an area that is not there.
+pub fn World.scale(w: World, area: u8) -> i32 { if w.has_area(area) { w.areas[w.area_number(area)].scale } else { 1 } }
+
+fn AreaData.entrance(a: AreaData, id: u8) -> Option<Entrance> {
+    for e in a.entrances { if e.id == id { return .Some(e) } }
+    .None
+}
+
+/// An entrance of the area, or the one of area 255 that it has instead.
+pub fn World.entrance(w: World, area: u8, id: u8) -> Option<Entrance> {
+    if w.has_area(area) { w.areas[w.area_number(area)].entrance(id) } else { .None }
+}
+
+test "the hash map gives small ids in order and larger ones by their slot" {
+    let few: Vec<u8> = [20, 3, 1]
+    let want: Vec<u8> = [1, 3, 20]
+    assert hash_map_order(few) == want
+    // 17 and 1 want the same slot; the second goes to 5 * 1 + 1 + 1.
+    let clash: Vec<u8> = [17, 1, 7]
+    let after: Vec<u8> = [17, 1, 7]
+    assert hash_map_order(clash) == after
+}

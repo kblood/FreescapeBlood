@@ -1,0 +1,357 @@
+namespace freescape.rules
+
+// Port of the last part of crates/freescape-data/src/rules.rs: what the player points at. The
+// original takes, of all objects the ray meets, the one that was drawn last.
+
+/// Field of view and shape of the original's picture, which is 240 pixels wide.
+const FOV: f32 = 75.0
+const ASPECT: f32 = 1.6
+const HALF_WIDTH: f32 = 120.0
+const RAY: f32 = 8192.0
+const RADIANS: f32 = 0.017453292
+const DEGREES: f32 = 57.29578
+
+/// What the pointer is on.
+@derive(Copy, Eq)
+pub enum Pick {
+    Nothing
+    /// The floor of areas 1 and 2.
+    Floor
+    Object(u8)
+}
+
+/// An object on a ray and how far away it is, in parts of RAY.
+@derive(Copy)
+priv struct Hit {
+    slot: u64
+    at: f32
+}
+
+/// What something points at, and how far away in world units: infinite for nothing.
+@derive(Copy, Eq)
+pub struct Aim {
+    pub pick: Pick
+    pub distance: f32
+}
+
+priv fn half_view() -> f32 { (FOV / 2.0 * RADIANS).tan() }
+
+priv fn front_of(yaw_degrees: f32, pitch_degrees: f32) -> [f32; 3] {
+    let yaw = yaw_degrees * RADIANS
+    let pitch = pitch_degrees * RADIANS
+    normalized([pitch.cos() * yaw.cos(), pitch.sin(), pitch.cos() * yaw.sin()])
+}
+
+/// The object in the middle of the view.
+pub fn Game.pick(g: Game, w: World) -> Pick {
+    let front = front_of(g.yaw, g.pitch)
+    g.pick_along(w, g.position, normalized(front), front)
+}
+
+/// What stops the way from the eyes to `to`: how far away it is.
+priv fn Game.stopped(g: Game, w: World, to: [f32; 3]) -> Option<Aim> {
+    let way = sub(to, g.position)
+    let length = dot(way, way).sqrt()
+    if length == 0.0 { return .None }
+    let best: Option<Aim> = .None
+    for s in w.areas[g.area].drawable {
+        let .Some(at) = g.hit(w, s.to_u64(), g.position, normalized(way)) else { continue }
+        let far = at * RAY
+        if far <= 0.0 || far >= length { continue }
+        if best is .Some(b) && b.distance <= far { continue }
+        best = .Some(Aim { pick: .Object(w.objects[s.to_u64()].source.id), distance: far })
+    }
+    best
+}
+
+/// What a hand at `from` points at, by the same rules as `pick`. A hand that is in or behind
+/// something the eyes see touches that thing, at distance 0.
+pub fn Game.ray(g: Game, w: World, from: [f32; 3], direction: [f32; 3]) -> Aim {
+    if g.stopped(w, from) is .Some(a) { return Aim { pick: a.pick, distance: 0.0 } }
+    let ray = normalized(direction)
+    let pick = g.pick_along(w, from, ray, ray)
+    let at: Option<f32> = match pick {
+        .Nothing => .None
+        .Floor => floor_hit(w.areas[g.area], from, ray)
+        .Object(id) => g.hit(w, w.areas[g.area].slots[id.to_u64()].to_u64(), from, ray)
+    }
+    Aim { pick: pick, distance: if at is .Some(d) { d * RAY } else { std.f32.INFINITY } }
+}
+
+priv fn Game.pick_along(g: Game, w: World, eyes: [f32; 3], ray: [f32; 3], front: [f32; 3]) -> Pick {
+    let hits: Vec<Hit> = []
+    for s in w.areas[g.area].drawable {
+        if g.hit(w, s.to_u64(), eyes, ray) is .Some(d) { hits.push(Hit { slot: s.to_u64(), at: d }) }
+    }
+    let floor = floor_hit(w.areas[g.area], eyes, ray)
+    if hits.is_empty() { return if floor.is_some() { .Floor } else { .Nothing } }
+    if hits.len() == 1 && !w.areas[g.area].outside() { return .Object(w.objects[hits[0].slot].source.id) }
+    // The last one painted wins; of two that are not in the painter's list, the closest. The floor
+    // is not in the list.
+    let order = g.draw_order(w, eyes, front)
+    let best_rank: i64 = -2
+    let best_at: f32 = 1.0
+    if floor is .Some(d) {
+        best_rank = -1
+        best_at = d
+    }
+    let found: Option<u64> = .None
+    for h in hits {
+        let rank: i64 = -1
+        for i in 0..order.len() { if order[i] == h.slot { rank = i.to_i64() } }
+        if rank > best_rank || (rank == best_rank && h.at < best_at) {
+            best_rank = rank
+            best_at = h.at
+            found = .Some(h.slot)
+        }
+    }
+    if found is .Some(s) { .Object(w.objects[s].source.id) } else { .Floor }
+}
+
+/// The floor is a slab whose top is at 0.
+priv fn floor_hit(area: AreaData, eyes: [f32; 3], ray: [f32; 3]) -> Option<f32> {
+    if !area.outside() || ray[1] >= 0.0 || eyes[1] < 0.0 { return .None }
+    let d = -eyes[1] / (ray[1] * RAY)
+    if d < 1.0 { .Some(d) } else { .None }
+}
+
+/// Where the ray meets the object, as a part of RAY.
+priv fn Game.hit(g: Game, w: World, slot: u64, eyes: [f32; 3], ray: [f32; 3]) -> Option<f32> {
+    if w.objects[slot].slanted || w.objects[slot].transparent { return .None }
+    let scale = w.areas[g.area].scale
+    let .Some(b) = g.bounds(w, slot, scale) else { return .None }
+    // Thin things are hit within half a pixel.
+    let tolerance: f32 = 0.5 * half_view() / HALF_WIDTH
+    let distance: f32 = 0.0
+    if w.objects[slot].line is .Some(l) {
+        let by = g.offset(w.objects[slot], scale)
+        let near = ray_to_segment(eyes, ray, Segment { a: mad(l.a, by, 1.0), b: mad(l.b, by, 1.0) })
+        if near.apart > near.along * tolerance { return .None }
+        distance = near.along / RAY
+    } else {
+        let centre: [f32; 3] = [(b.lo[0] + b.hi[0]) * 0.5, (b.lo[1] + b.hi[1]) * 0.5, (b.lo[2] + b.hi[2]) * 0.5]
+        let pad = dot(sub(centre, eyes), ray) * tolerance
+        for a in 0u64..3 {
+            if pad > 0.0 && b.lo[a] == b.hi[a] {
+                b.lo[a] -= pad
+                b.hi[a] += pad
+            }
+        }
+        let .Some(d) = sweep(eyes, ray, b) else { return .None }
+        distance = d
+    }
+    let minus_zero = distance.to_bits() == 0x80000000
+    if distance < 1.0 && !minus_zero { .Some(distance) } else { .None }
+}
+
+@derive(Copy)
+priv struct Painted {
+    slot: u64
+    b: Bounds
+}
+
+/// Whether the box is in the view, by ScummVM's rough test.
+priv fn in_view(b: Bounds, camera: [f32; 3], front: [f32; 3], planes: [[f32; 3]; 4], near: f32, far: f32) -> bool {
+    let at = dot(camera, front)
+    if !(b.reach(front) - at >= near - 32.0) { return false }
+    if !(-b.reach([-front[0], -front[1], -front[2]]) - at <= far + 32.0) { return false }
+    for p in planes { if !(b.reach(p) - dot(camera, p) >= -32.0) { return false } }
+    true
+}
+
+/// Objects in the order they are painted.
+priv fn Game.draw_order(g: Game, w: World, eyes: [f32; 3], front: [f32; 3]) -> Vec<u64> {
+    let outside = w.areas[g.area].outside()
+    let scale = w.areas[g.area].scale
+    let near: f32 = if outside { 2.0 } else { 0.5 }
+    let far: f32 = if outside { 999400.0 } else { 9994.0 }
+    let camera = g.eye_off_walls(w, eyes, near + 1.0)
+
+    let side = cross(front, [0.0, 1.0, 0.0])
+    let right: [f32; 3] = if dot(side, side) < 0.0001 { [1.0, 0.0, 0.0] } else { normalized(side) }
+    let up = normalized(cross(right, front))
+    let wide = half_view()
+    let high = wide / ASPECT
+    let planes: [[f32; 3]; 4] = [
+        mad(right, front, wide),
+        mad([-right[0], -right[1], -right[2]], front, wide),
+        mad(up, front, high),
+        mad([-up[0], -up[1], -up[2]], front, high)
+    ]
+    let list: Vec<Painted> = []
+    // Global objects first, then the area's own.
+    for global in [true, false] {
+        for s in w.areas[g.area].moving {
+            let slot = s.to_u64()
+            if (if w.objects[slot].cell is .Some(c) { c.global } else { false }) != global { continue }
+            let .Some(b) = g.bounds(w, slot, scale) else { continue }
+            if !in_view(b, camera, front, planes, near, far) { continue }
+            list.push(Painted { slot: slot, b: w.objects[slot].sort_bounds.moved(sub(g.offset(w.objects[slot], scale), camera)) })
+        }
+    }
+    for _ in 1..(if list.is_empty() { 1u64 } else { list.len() }) {
+        let changed = false
+        for j in 0..list.len() - 1 {
+            if !paints_in_order(list[j].b, list[j + 1].b) {
+                list.swap(j, j + 1)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let out: Vec<u64> = []
+    for p in list { out.push(p.slot) }
+    out
+}
+
+/// The eyes, at least `separation` from the sides of walls.
+priv fn Game.eye_off_walls(g: Game, w: World, eyes: [f32; 3], separation: f32) -> [f32; 3] {
+    let scale = w.areas[g.area].scale
+    let cam = eyes
+    for _ in 0u64..4 {
+        let adjusted = false
+        for s in w.areas[g.area].drawable {
+            let .Some(b) = g.bounds(w, s.to_u64(), scale) else { continue }
+            if cam[1] <= b.lo[1] || cam[1] >= b.hi[1] { continue }
+            let x = cam[0] - cam[0].clamp(b.lo[0], b.hi[0])
+            let z = cam[2] - cam[2].clamp(b.lo[2], b.hi[2])
+            let distance = (x * x + z * z).sqrt()
+            if distance >= separation { continue }
+            if distance > 0.0001 {
+                cam[0] += x / distance * (separation - distance)
+                cam[2] += z / distance * (separation - distance)
+            } else {
+                let low: [f32; 2] = [cam[0] - b.lo[0], cam[2] - b.lo[2]]
+                let high: [f32; 2] = [b.hi[0] - cam[0], b.hi[2] - cam[2]]
+                let i: u64 = if low[0].min(high[0]) <= low[1].min(high[1]) { 0 } else { 1 }
+                cam[2 * i] += if low[i] < high[i] { -(low[i] + separation) } else { high[i] + separation }
+            }
+            adjusted = true
+        }
+        if !adjusted { break }
+    }
+    cam
+}
+
+const PARTS: [f32; 5] = [0.5, 0.25, 0.75, 0.03, 0.97]
+
+/// Yaw and pitch that put the middle of the view on this point, if the object is seen there.
+priv fn Game.try_point(g: Game, w: World, slot: u64, point: [f32; 3]) -> Option<[f32; 2]> {
+    let to = sub(point, g.position)
+    let flat = (to[0] * to[0] + to[2] * to[2]).sqrt()
+    let yaw = (to[2].atan2(to[0]) * DEGREES).rem_euclid(360.0)
+    let pitch = (to[1].atan2(flat) * DEGREES).clamp(-89.9, 90.0)
+    let front = front_of(yaw, pitch)
+    if g.hit(w, slot, g.position, front).is_none() { return .None }
+    if g.pick_along(w, g.position, front, front) != Pick.Object(w.objects[slot].source.id) { return .None }
+    .Some([yaw, pitch])
+}
+
+/// Yaw and pitch that put the middle of the view on a visible part of the object. Tries its
+/// middle and a grid of points on its bounds.
+pub fn Game.aim_at(g: Game, w: World, id: u8) -> Option<[f32; 2]> {
+    let scale = w.areas[g.area].scale
+    let .Some(slot) = w.slot(g.area_id(w), id) else { return .None }
+    let .Some(b) = g.bounds(w, slot, scale) else { return .None }
+    if w.objects[slot].line is .Some(l) {
+        let by = g.offset(w.objects[slot], scale)
+        let a = mad(l.a, by, 1.0)
+        let along = sub(mad(l.b, by, 1.0), a)
+        for t in PARTS { if g.try_point(w, slot, mad(a, along, t)) is .Some(v) { return .Some(v) } }
+        return .None
+    }
+    if g.try_point(w, slot, within(b, [0.5, 0.5, 0.5])) is .Some(v) { return .Some(v) }
+    // The faces towards the eyes.
+    for axis in 0u64..3 {
+        let side: f32 = if g.position[axis] < b.lo[axis] { 0.0 } else if g.position[axis] > b.hi[axis] { 1.0 } else { continue }
+        for u in PARTS {
+            for v in PARTS {
+                let t: [f32; 3] = [u, v, v]
+                t[axis] = side
+                if axis == 0 { t[1] = u }
+                if g.try_point(w, slot, within(b, t)) is .Some(aim) { return .Some(aim) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn within(b: Bounds, t: [f32; 3]) -> [f32; 3] {
+    let p: [f32; 3] = [0.0, 0.0, 0.0]
+    for a in 0u64..3 { p[a] = b.lo[a] + (b.hi[a] - b.lo[a]) * t[a] }
+    p
+}
+
+@derive(Copy)
+priv struct Near {
+    apart: f32
+    along: f32
+}
+
+/// How far a ray passes from a segment, and how far along.
+priv fn ray_to_segment(from: [f32; 3], ray: [f32; 3], s: Segment) -> Near {
+    let segment = sub(s.b, s.a)
+    let offset = sub(from, s.a)
+    let dd = dot(ray, ray)
+    let ds = dot(ray, segment)
+    let ss = dot(segment, segment)
+    let dof = dot(ray, offset)
+    let sof = dot(segment, offset)
+    let denominator = dd * ss - ds * ds
+    let t: f32 = if ss <= 0.0 { 0.0 } else if denominator > 0.0 { ((dd * sof - ds * dof) / denominator).clamp(0.0, 1.0) } else { (sof / ss).clamp(0.0, 1.0) }
+    let along = ((ds * t - dof) / dd).max(0.0)
+    let apart = sub(mad(from, ray, along), mad(s.a, segment, t))
+    Near { apart: dot(apart, apart).sqrt(), along: along }
+}
+
+/// The face of the box a ray enters by, `.None` when it starts past it.
+priv fn sweep(from: [f32; 3], ray: [f32; 3], b: Bounds) -> Option<f32> {
+    let first: f32 = 1.0
+    let found = false
+    for axis in 0u64..3 {
+        let step = ray[axis] * RAY
+        if step == 0.0 { continue }
+        let s = ((if step > 0.0 { b.lo[axis] } else { b.hi[axis] }) - from[axis]) / step
+        if s >= 0.0 && s < first && crosses(from, ray, b, s, (axis + 1) % 3) && crosses(from, ray, b, s, (axis + 2) % 3) {
+            first = s
+            found = true
+        }
+    }
+    if found { .Some(first) } else { .None }
+}
+
+priv fn crosses(from: [f32; 3], ray: [f32; 3], b: Bounds, s: f32, a: u64) -> bool {
+    let at = s * ray[a] * RAY
+    at >= b.lo[a] - from[a] && at <= b.hi[a] - from[a]
+}
+
+/// Whether B may be painted after A: closer on some axis, with A closer on none. Both relative to
+/// the camera.
+priv fn paints_in_order(a: Bounds, b: Bounds) -> bool {
+    let b_closer = false
+    for axis in 0u64..3 {
+        let min_a = a.lo[axis]
+        let max_a = a.hi[axis]
+        let min_b = b.lo[axis]
+        let max_b = b.hi[axis]
+        // They overlap on this axis.
+        if min_a < max_b && min_b < max_a { continue }
+        let negative_a = min_a < 0.0
+        let negative_b = min_b < 0.0
+        let a_closer = false
+        if negative_a != (max_a < 0.0) {
+            a_closer = true
+        } else if negative_b != (max_b < 0.0) {
+            a_closer = false
+        } else if negative_a != negative_b {
+            continue
+        } else {
+            let difference = min_b - min_a
+            if difference == 0.0 { difference = max_b - max_a }
+            a_closer = (difference < 0.0) == negative_b
+        }
+        if a_closer { return false }
+        b_closer = true
+    }
+    b_closer
+}

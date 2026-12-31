@@ -1,0 +1,390 @@
+namespace freescape.rules
+
+// Port of crates/freescape-data/src/fcl_vm.rs: runs the FCL scripts on a game, as ScummVM's
+// language/execution_freescape.cpp does for Castle Master 1 DOS.
+//
+// - A script is a list of blocks: instructions after each other with the same trigger. A block
+//   runs when its trigger is among the dispatched ones. All blocks of one trigger share one skip
+//   state; triggers never share it.
+// - A failed test skips to its ELSE or ENDIF, or to the end of that trigger's code.
+// - GOTO switches the area at once. The rest of the script addresses objects in the new area.
+// - EXECUTE runs another object's code and ends the block it stands in.
+//
+// Rust reaches the objects through a trait and lets a caller take over chains of GOTOs. Here the
+// VM works on `World` and `Game` directly, and there are no copies of score, energy and shield
+// beside their variables.
+
+/// Variables with a meaning of their own.
+pub const VAR_SCORE: u64 = 61
+pub const VAR_ENERGY: u64 = 62
+pub const VAR_STRENGTH: u64 = 29
+/// Set to a key number by a script to hand the key over.
+const VAR_NEW_KEY: u64 = 32
+const VAR_KEY_COUNT: u64 = 31
+/// Operands are one byte, so the table never grows.
+pub const VAR_COUNT: u64 = 256
+/// Bits 1 to 32; bit 0 is not used.
+pub const BIT_COUNT: u64 = 33
+
+pub const MAX_STRENGTH: i32 = 24
+const MAX_ENERGY: i32 = 63
+/// Keys the player can carry.
+const MAX_KEYS: u64 = 10
+/// Nested EXECUTE. ScummVM has no limit; the game's scripts nest two deep.
+const MAX_CALL_DEPTH: u64 = 16
+
+/// An area and an object or entrance in it.
+@derive(Copy, Eq)
+pub struct Place {
+    pub area: u8
+    pub id: u8
+}
+
+@derive(Copy, Eq)
+pub struct ObjState {
+    pub invisible: bool = false
+    pub destroyed: bool = false
+}
+
+/// The triggers of a dispatch, or the ones that occur in a script.
+@derive(Copy, Eq)
+pub struct Triggers {
+    pub collided: bool = false
+    pub timeout: bool = false
+    pub shot: bool = false
+    pub activated: bool = false
+}
+
+pub fn Triggers.only(c: freescape.data.Condition) -> Triggers {
+    match c {
+        .Collided => Triggers { collided: true }
+        .Timeout => Triggers { timeout: true }
+        .Shot => Triggers { shot: true }
+        .Activated => Triggers { activated: true }
+    }
+}
+
+pub fn Triggers.contains(t: Triggers, c: freescape.data.Condition) -> bool {
+    match c {
+        .Collided => t.collided
+        .Timeout => t.timeout
+        .Shot => t.shot
+        .Activated => t.activated
+    }
+}
+
+pub fn Triggers.meets(t: Triggers, o: Triggers) -> bool {
+    (t.collided && o.collided) || (t.timeout && o.timeout) || (t.shot && o.shot) || (t.activated && o.activated)
+}
+
+/// A script, with the triggers that occur in it.
+pub struct Code {
+    pub instructions: Vec<freescape.data.FclInstruction> = []
+    pub has: Triggers = Triggers {}
+}
+
+pub fn Code.parse(bytes: [u8]) -> Code {
+    let c = Code { instructions: freescape.data.parse_fcl(bytes) }
+    for i in c.instructions {
+        match i.condition {
+            .Collided => { c.has.collided = true }
+            .Timeout => { c.has.timeout = true }
+            .Shot => { c.has.shot = true }
+            .Activated => { c.has.activated = true }
+        }
+    }
+    c
+}
+
+/// What a script asks the engine to show or play, with the area it stands in where a GOTO
+/// earlier in the script makes that matter.
+@derive(Copy, Eq)
+priv enum Effect {
+    Goto { area: u8, entrance: u8 }
+    Print(u8)
+    /// EXECUTE clears the pending messages.
+    ClearMessages
+    /// A called object did nothing.
+    NoEffect
+    Sound { id: u8, sync: bool }
+    StartAnim { area: u8, id: u8 }
+    Spfx { area: u8, from: u8, to: u8 }
+    Redraw
+    /// 1/50 s.
+    Delay(u8)
+    /// A key was handed over at a REDRAW.
+    Key(u8)
+}
+
+/// How far one trigger's code has skipped. The depths go negative when a script has more ENDIFs
+/// than tests.
+@derive(Copy)
+priv struct Flow {
+    skip: bool = false
+    skip_depth: i32 = 0
+    depth: i32 = 0
+}
+
+/// One run of a script, with the scripts it calls.
+priv struct Run {
+    /// The area objects are looked up in; follows every GOTO.
+    area: u8
+    call_depth: u64 = 0
+    effects: Vec<Effect> = []
+}
+
+/// Runs a script; true when its last block did something besides tests.
+fn execute(w: World, mut g: Game, c: Code, on: Triggers) -> bool {
+    if !on.meets(c.has) { return false }
+    let r = Run { area: g.area_id(w) }
+    let executed = run_code(w, mut g, mut r, c.instructions, on)
+    log_effects(w, mut g, mut r)
+    executed
+}
+
+priv fn run_code(w: World, mut g: Game, mut r: Run, code: Vec<freescape.data.FclInstruction>, on: Triggers) -> bool {
+    let flows: [Flow; 4] = [Flow {}; 4]
+    let executed = false
+    let start: u64 = 0
+    while start < code.len() {
+        let c = code[start].condition
+        let end = start + 1
+        while end < code.len() && code[end].condition == c { end += 1 }
+        if on.contains(c) {
+            let slot: u64 = match c {
+                .Collided => 0
+                .Timeout => 1
+                .Shot => 2
+                .Activated => 3
+            }
+            executed = run_block(w, mut g, mut r, code, start, end, mut flows[slot])
+        }
+        start = end
+    }
+    executed
+}
+
+/// Runs code[start..end].
+priv fn run_block(w: World, mut g: Game, mut r: Run, code: Vec<freescape.data.FclInstruction>, start: u64, end: u64, mut flow: Flow) -> bool {
+    let executed = false
+    let loop_head = start
+    let rounds: u8 = 0
+    let ip = start
+    while ip < end {
+        let i = code[ip]
+        let is_test = match i.opcode {
+            11 | 14 | 30 | 31 | 32 | 33 | 46 | 47 => true
+            _ => false
+        }
+        // The depth counts skipped instructions too.
+        if is_test { flow.depth += 1 } else if i.opcode == 45 { flow.depth -= 1 }
+
+        if flow.skip {
+            // Only the ELSE or ENDIF of the failed test resumes; tests in between are not asked.
+            if i.opcode == 44 && flow.skip_depth == flow.depth - 1 { flow.skip = false }
+            if i.opcode == 45 && flow.skip_depth == flow.depth { flow.skip = false }
+            ip += 1
+            continue
+        }
+
+        if !is_test { executed = true }
+        match i.opcode {
+            // ELSE: reached from the branch that ran.
+            44 => {
+                flow.skip = true
+                flow.skip_depth = flow.depth - 1
+            }
+            45 => {}
+            41 => {
+                loop_head = ip
+                rounds = i.source
+            }
+            42 => {
+                // The body runs `source` times.
+                if rounds > 1 { ip = loop_head }
+                if rounds > 0 { rounds -= 1 }
+            }
+            18 => run_goto(w, mut g, mut r, i.source, i.destination.to_u8())
+            48 => {
+                // Ends this block, not the later ones.
+                run_call(w, mut g, mut r, i.source)
+                ip = end
+            }
+            _ => {
+                if !is_test {
+                    run_effect(w, mut g, mut r, i)
+                } else if !passes(w, g, r.area, i) {
+                    flow.skip = true
+                    flow.skip_depth = flow.depth - 1
+                }
+            }
+        }
+        ip += 1
+    }
+    executed
+}
+
+/// Low byte with sign.
+priv fn low_byte(v: i32) -> i8 { v.to_i8() }
+
+/// Whether the code guarded by a test runs.
+priv fn passes(w: World, g: Game, area: u8, i: freescape.data.FclInstruction) -> bool {
+    match i.opcode {
+        // The full variable against a byte without sign.
+        11 => g.vars[i.source.to_u64()] == (i.destination & 0xFF)
+        14 => {
+            let bit: u8 = if i.source.to_u64() < BIT_COUNT { g.bits[i.source.to_u64()] } else { 0 }
+            bit.to_i32() == (i.destination & 0xFF)
+        }
+        // An object the area lacks counts as invisible.
+        30 | 31 => {
+            let hidden = if g.object_state(w, area, i.source) is .Some(o) { o.invisible } else { true }
+            hidden != (i.opcode == 30)
+        }
+        // In another area. An unknown area fails 33 only; a missing object counts as visible.
+        32 | 33 => {
+            if !w.has_area(i.source) { return i.opcode == 32 }
+            let hidden = if g.object_state(w, i.source, i.destination.to_u8()) is .Some(o) { o.invisible } else { false }
+            hidden != (i.opcode == 32)
+        }
+        46 => low_byte(g.vars[i.source.to_u64()]) >= low_byte(i.destination)
+        _ => low_byte(g.vars[i.source.to_u64()]) <= low_byte(i.destination)
+    }
+}
+
+priv fn run_goto(w: World, mut g: Game, mut r: Run, area: u8, entrance: u8) {
+    r.effects.push(.Goto { area: area, entrance: entrance })
+    if !w.has_area(area) { return }
+    if g.goto_depth < MAX_GOTO_DEPTH {
+        log_effects(w, mut g, mut r)
+        goto_area(w, mut g, area, entrance)
+        r.area = g.area_id(w)
+    } else {
+        r.area = area
+    }
+}
+
+/// EXECUTE: the object in the current area, else in area 255, else an entrance of area 255.
+priv fn run_call(w: World, mut g: Game, mut r: Run, id: u8) {
+    if r.call_depth >= MAX_CALL_DEPTH { return }
+    r.call_depth += 1
+    let slot = w.slot(r.area, id)
+    if slot.is_none() { slot = w.slot(255, id) }
+    if slot is .Some(s) {
+        // As shot, collided and activated at once, whatever triggered the caller.
+        if !w.objects[s].code.instructions.is_empty() { r.effects.push(.ClearMessages) }
+        if !run_code(w, mut g, mut r, w.objects[s].code.instructions, Triggers { shot: true, collided: true, activated: true }) {
+            r.effects.push(.NoEffect)
+        }
+    } else {
+        for e in w.global_entrances {
+            if e.id == id {
+                let _ = run_code(w, mut g, mut r, e.code.instructions, Triggers { shot: true, collided: true, activated: true, timeout: true })
+                break
+            }
+        }
+    }
+    r.call_depth -= 1
+}
+
+/// REDRAW also hands over a key set by the script.
+priv fn run_redraw(mut g: Game, mut r: Run) {
+    r.effects.push(.Redraw)
+    if g.collect_key() is .Some(key) { r.effects.push(.Key(key)) }
+}
+
+/// Energy and strength have limits when something is added to them.
+priv fn limited(v: u64, value: i32) -> i32 {
+    let most = if v == VAR_ENERGY { MAX_ENERGY } else if v == VAR_STRENGTH { MAX_STRENGTH } else { return value }
+    if value < 0 { 0 } else if value > most { most } else { value }
+}
+
+/// Everything that is not control flow.
+priv fn run_effect(w: World, mut g: Game, mut r: Run, i: freescape.data.FclInstruction) {
+    // An object instruction names an area and an object when its second operand is above 0,
+    // else an object of the current area.
+    let far = i.destination > 0
+    let area = if far { i.source } else { r.area }
+    let id = if far { i.destination.to_u8() } else { i.source }
+    let v = i.source.to_u64()
+    let has_bit = v >= 1 && v < BIT_COUNT
+    match i.opcode {
+        // VIS. A destroyed object stays destroyed.
+        4 | 7 => { if g.object_state(w, area, id) is .Some(o) { g.change_object(w, area, id, true, o.destroyed) } }
+        5 | 8 => { if g.object_state(w, area, id) is .Some(o) { g.change_object(w, area, id, false, o.destroyed) } }
+        3 | 6 => { if g.object_state(w, area, id) is .Some(o) { g.change_object(w, area, id, o.invisible, o.destroyed) } }
+        16 | 17 => g.destroy_object(w, area, id)
+        12 => { if has_bit { g.bits[v] = 1 } }
+        13 => { if has_bit { g.bits[v] = 0 } }
+        29 => { if has_bit { g.bits[v] ^= 1 } }
+        1 | 2 | 9 | 19 => { g.vars[v] = limited(v, g.vars[v].wrapping_add(i.destination)) }
+        10 => { g.vars[v] = g.vars[v].wrapping_sub(i.destination) }
+        20 => { g.vars[v] = i.destination }
+        15 | 28 => r.effects.push(.Sound { id: i.source, sync: i.opcode == 28 })
+        25 => {
+            r.effects.push(.Spfx { area: r.area, from: i.source, to: i.destination.to_u8() })
+            run_redraw(mut g, mut r)
+        }
+        26 => run_redraw(mut g, mut r)
+        27 => r.effects.push(.Delay(i.source))
+        34 => r.effects.push(.Print(i.source))
+        37 => r.effects.push(.StartAnim { area: r.area, id: i.source })
+        // NOP, SCREEN and SETFLAGS do nothing.
+        _ => {}
+    }
+}
+
+/// Hands over the key a script put in variable 32, if any.
+fn Game.collect_key(mut g: Game) -> Option<u8> {
+    let key = g.vars[VAR_NEW_KEY]
+    if key <= 0 { return .None }
+    g.vars[VAR_NEW_KEY] = 0
+    if g.keys.len() >= MAX_KEYS { return .None }
+    g.vars[VAR_KEY_COUNT] += 1
+    if key.to_u64() < BIT_COUNT { g.bits[key.to_u64()] = 1 }
+    g.keys.push(key.to_u8())
+    .Some(key.to_u8())
+}
+
+/// Moves what a script did to the event log, and starts the animations it asked for.
+priv fn log_effects(w: World, mut g: Game, mut r: Run) {
+    for bit in 1u64..BIT_COUNT {
+        if g.bits[bit] != g.logged_bits[bit] {
+            g.events.push(.Bit { bit: bit.to_u8(), set: g.bits[bit] != 0 })
+            g.logged_bits[bit] = g.bits[bit]
+        }
+    }
+    for e in r.effects {
+        g.events.push(match e {
+            .Goto { area, entrance } => {
+                g.moved_area = true
+                GameEvent.Goto { area: area, entrance: entrance }
+            }
+            .Print(index) => if index >= FIRST_RIDDLE { GameEvent.Riddle(index - FIRST_RIDDLE) } else { GameEvent.Message(index) }
+            .ClearMessages => GameEvent.ClearMessages
+            .NoEffect => GameEvent.Message(MSG_NO_EFFECT)
+            .Sound { id, sync } => {
+                g.sounded = true
+                GameEvent.Sound { id: id, sync: sync }
+            }
+            .StartAnim { area, id } => GameEvent.StartAnim { area: area, id: id }
+            .Spfx { area, from, to } => GameEvent.Spfx { area: area, from: from, to: to }
+            .Redraw => GameEvent.Redraw
+            .Delay(ticks) => GameEvent.Delay(ticks)
+            .Key(key) => GameEvent.Key(key)
+        })
+        if e is .StartAnim { area, id } { g.start_group(w, area, id) }
+    }
+    r.effects.clear()
+}
+
+/// STARTANIM names a group or a member of one; the step stays.
+fn Game.start_group(mut g: Game, w: World, area: u8, id: u8) {
+    let .Some(slot) = w.slot(area, id) else { return }
+    let index = w.objects[slot].group
+    if index == NONE { return }
+    let object = w.groups[index.to_u64()].object.to_u64()
+    if g.destroyed[object] { return }
+    g.groups[index.to_u64()].active = true
+    g.set_visible(w, area, object, true, false)
+}

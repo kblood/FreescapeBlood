@@ -1,0 +1,913 @@
+namespace freescape.rules
+
+// Port of the second part of crates/freescape-data/src/rules.rs: Castle Master 1 DOS without a
+// screen, after ScummVM's engines/freescape where isCastle() && isDOS().
+//
+// - An action takes no game time; `pass_ticks` does. After each action the frame work that does
+//   not depend on the clock runs until nothing is left: objects that appeared, drops, keys, ends.
+// - REDRAW and DELAY take no time here either; they are in the event log.
+// - An object that is invisible or destroyed is not collided with, not hit and not picked, and
+//   its state lasts when the player leaves the area.
+
+pub const TICKS_PER_SECOND: u32 = 50
+/// A shot arrives after 8 frames of 1/60 s.
+pub const SHOT_TICKS: u32 = 7
+const VAR_SPIRITS_KILLED: u64 = 28
+const VAR_CRAWLING: u64 = 30
+/// Bit of the princess, the other character one can play.
+const BIT_PRINCESS: u64 = 32
+const SPIRITS_TO_KILL: i32 = 26
+/// Where the marker of the spirits begins, and where the game is lost.
+const SPIRITS_METER_START: i32 = 32
+const SPIRITS_METER_MAX: i32 = 64
+/// GOTO inside the conditions a GOTO runs. ScummVM has no limit; the game nests none.
+const MAX_GOTO_DEPTH: u64 = 8
+/// Frames an action may keep busy. Conditions that show an object on every pass need two.
+const MAX_FRAMES: u64 = 16
+
+/// The rules' own messages, as places in the game's table of texts.
+pub const MSG_TIMEOUT: u8 = 1
+pub const MSG_NO_STRENGTH: u8 = 2
+pub const MSG_CRUSHED: u8 = 3
+pub const MSG_FALLEN: u8 = 4
+pub const MSG_OUT_OF_REACH: u8 = 7
+pub const MSG_NO_EFFECT: u8 = 8
+const MSG_NO_ROOM: u8 = 11
+const MSG_TOO_WEAK: u8 = 12
+pub const MSG_CRAWL: u8 = 13
+pub const MSG_WALK: u8 = 14
+pub const MSG_RUN: u8 = 15
+/// Messages from here on are pages of riddles.
+pub const FIRST_RIDDLE: u8 = 129
+
+/// How the player moves; crawling also halves the height.
+@derive(Copy, Eq)
+pub enum Gait {
+    Crawl
+    Walk
+    Run
+}
+
+pub fn Gait.index(g: Gait) -> u64 {
+    match g {
+        .Crawl => 0
+        .Walk => 1
+        .Run => 2
+    }
+}
+
+/// Direction of a step, relative to the heading.
+@derive(Copy, Eq)
+pub enum StepDir {
+    Forward
+    Back
+    Left
+    Right
+}
+
+@derive(Copy, Eq)
+pub enum Ending {
+    /// Entered area 74.
+    Won
+    NoStrength
+    Fallen
+    Crushed
+    /// The spirits took over the castle.
+    Timeout
+}
+
+@derive(Copy, Eq)
+pub enum HurtBy {
+    Fall
+    Ghost
+    /// A small object appeared on the player.
+    Object
+}
+
+/// What an action did, in order. Within one script, visibility changes come before the messages,
+/// sounds and bits they stand between, up to the next GOTO.
+@derive(Copy, Eq)
+pub enum GameEvent {
+    /// The player entered an area.
+    Goto { area: u8, entrance: u8 }
+    /// The code of an object was run with this trigger.
+    Code { area: u8, id: u8, trigger: freescape.data.Condition }
+    /// An object changed.
+    Object { area: u8, id: u8, visible: bool, destroyed: bool }
+    Bit { bit: u8, set: bool }
+    Key(u8)
+    /// Older messages vanish.
+    ClearMessages
+    /// A message of the game's table, from a script or one of the MSG_ constants.
+    Message(u8)
+    /// A riddle page.
+    Riddle(u8)
+    Sound { id: u8, sync: bool }
+    /// The player walked into something solid.
+    Bump
+    Climbed
+    /// A fall that does not hurt by itself.
+    Fell(u8)
+    Hurt { strength: i32, by: HurtBy }
+    StartAnim { area: u8, id: u8 }
+    Spfx { area: u8, from: u8, to: u8 }
+    Redraw
+    /// 1/50 s.
+    Delay(u8)
+    Ended(Ending)
+}
+
+/// What activating an object from here can do.
+@derive(Copy, Eq)
+pub enum Reach {
+    Ok
+    TooFar
+    /// More than 5 cells of 32 world units on some axis: nothing happens.
+    TooLarge
+}
+
+@derive(Copy)
+priv struct GroupState {
+    step: i16 = 0
+    active: bool = true
+}
+
+@derive(Copy)
+priv struct Shot {
+    /// Index of the area.
+    area: u64
+    /// `.None` for the floor.
+    object: Option<u8>
+}
+
+/// A step made by smooth movement.
+@derive(Copy)
+priv struct SmoothStep {
+    travel: f32 = 0.0
+    collided: u8 = 0
+    face: bool = false
+    blocked: bool = false
+}
+
+/// One state of play, driven by actions. Each action records what it did in `events`.
+pub struct Game {
+    pub bits: Vec<u8>
+    pub vars: Vec<i32>
+    /// The keys the player carries.
+    pub keys: Vec<u8> = []
+    pub events: Vec<GameEvent> = []
+    pub ending: Option<Ending> = .None
+    /// Index into the areas of the world.
+    area: u64
+    /// Eyes, height and scale in the movement's units.
+    pub player: CellPlayer
+    /// The eyes in world units (32 to a cell of a scale 1 area), finer than `player`.
+    pub position: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Degrees: 0 is +x, 90 is +z.
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub gait: Gait = .Run
+    movement: CellMovement = CellMovement {}
+    /// `movement.objects` is out of date.
+    stale: bool = true
+    hidden: Vec<bool>
+    destroyed: Vec<bool>
+    explored: Vec<bool>
+    groups: Vec<GroupState>
+    /// Current origins of group members.
+    origins: Vec<[u8; 3]>
+    /// Objects shown and not yet checked against the player.
+    appeared: Vec<Place> = []
+    settle: bool = false
+    drop: bool = false
+    fallen: bool = false
+    crushed: bool = false
+    /// The groups of the area have not moved since the player came.
+    animate: bool = true
+    shot: Option<Shot> = .None
+    shot_until: u32 = 0
+    /// The area whose sensors are live: the last one entered by an entrance.
+    sensor_area: u64
+    /// The clock, in 1/50 s.
+    pub ticks: u32 = 0
+    spirits_meter: i32 = SPIRITS_METER_START
+    timed_out: bool = false
+    smooth: SmoothStep = SmoothStep {}
+    goto_depth: u64 = 0
+    /// Whether the last scripts played a sound or changed the area.
+    sounded: bool = false
+    moved_area: bool = false
+    logged_bits: Vec<u8>
+}
+
+/// A new game at the start of the castle.
+pub fn Game.new(w: World, princess: bool) -> Game {
+    let bits: Vec<u8> = Vec.filled<u8>(BIT_COUNT, 0)
+    if princess { bits[BIT_PRINCESS] = 1 }
+    let vars: Vec<i32> = Vec.filled<i32>(VAR_COUNT, 0)
+    vars[8] = 128
+    vars[VAR_STRENGTH] = 16
+    vars[VAR_ENERGY] = 1
+    let hidden: Vec<bool> = []
+    // Groups always start visible.
+    for o in w.objects { hidden.push(o.source.initially_invisible() && o.source.obj_type != GROUP) }
+    let explored = Vec.filled<bool>(256, false)
+    // The start area scores nothing.
+    explored[w.start_area.to_u64()] = true
+    let at = w.area_number(w.start_area)
+    let g = Game {
+        bits: bits.clone()
+        vars: vars
+        area: at
+        player: CellPlayer { scale: w.areas[at].scale }
+        destroyed: Vec.filled<bool>(hidden.len(), false)
+        hidden: hidden
+        explored: explored
+        groups: Vec.filled<GroupState>(w.groups.len(), GroupState {})
+        origins: w.member_origins.clone()
+        sensor_area: at
+        logged_bits: bits
+    }
+    g.events.push(.Goto { area: w.start_area, entrance: w.start_entrance })
+    goto_area(w, mut g, w.start_area, w.start_entrance)
+    // The clock of the original raises the spirits at once.
+    g.raise_spirits()
+    g.finish(w)
+    g
+}
+
+// ---- Objects ----
+
+priv fn Game.is_there(g: Game, slot: u64) -> bool { !g.hidden[slot] && !g.destroyed[slot] }
+
+priv fn Game.origin_of(g: Game, o: WorldObject) -> [u8; 3] {
+    if o.member == NONE { o.source.pos } else { g.origins[o.member.to_u64()] }
+}
+
+/// The object as the movement sees it, where it is now.
+priv fn Game.cell(g: Game, o: WorldObject) -> Option<CellObject> {
+    let .Some(c) = o.cell else { return .None }
+    c.origin = g.origin_of(o)
+    .Some(c)
+}
+
+/// How far a group has moved the object, in world units.
+fn Game.offset(g: Game, o: WorldObject, scale: i32) -> [f32; 3] {
+    let by: [f32; 3] = [0.0, 0.0, 0.0]
+    if o.member == NONE { return by }
+    let now = g.origin_of(o)
+    for a in 0u64..3 { by[a] = 32.0 * (now[a].to_f32() - o.source.pos[a].to_f32()) / scale.to_f32() }
+    by
+}
+
+fn Game.set_visible(mut g: Game, w: World, area: u8, slot: u64, visible: bool, destroyed: bool) {
+    if g.hidden[slot] == !visible && g.destroyed[slot] == destroyed { return }
+    g.hidden[slot] = !visible
+    g.destroyed[slot] = destroyed
+    g.stale = true
+    g.events.push(.Object { area: area, id: w.objects[slot].source.id, visible: visible, destroyed: destroyed })
+}
+
+/// VIS, INVIS and TOGVIS.
+fn Game.change_object(mut g: Game, w: World, area: u8, id: u8, visible: bool, destroyed: bool) {
+    let .Some(slot) = w.slot(area, id) else { return }
+    g.set_visible(w, area, slot, visible, destroyed)
+    if visible {
+        // Counts as an appearance even if the object was visible.
+        g.settle = true
+        let p = Place { area: area, id: id }
+        if !g.appeared.contains(p) { g.appeared.push(p) }
+    } else {
+        g.drop = true
+    }
+}
+
+/// DESTROY makes nothing drop, and a dying ghost ends the shot.
+fn Game.destroy_object(mut g: Game, w: World, area: u8, id: u8) {
+    let .Some(slot) = w.slot(area, id) else { return }
+    if w.objects[slot].source.obj_type == SENSOR && !g.destroyed[slot] { g.shot_until = g.ticks }
+    g.set_visible(w, area, slot, false, true)
+}
+
+/// The list of objects the movement keeps to.
+priv fn Game.refresh_objects(mut g: Game, w: World) {
+    if !g.stale { return }
+    g.stale = false
+    g.movement.objects.clear()
+    for s in w.areas[g.area].moving {
+        if !g.is_there(s.to_u64()) { continue }
+        if g.cell(w.objects[s.to_u64()]) is .Some(c) { g.movement.objects.push(c) }
+    }
+}
+
+/// The bounds of a present object, where it is now.
+fn Game.bounds(g: Game, w: World, slot: u64, scale: i32) -> Option<Bounds> {
+    if !g.is_there(slot) { return .None }
+    let .Some(b) = w.objects[slot].bounds else { return .None }
+    .Some(if w.objects[slot].member == NONE { b } else { b.moved(g.offset(w.objects[slot], scale)) })
+}
+
+/// Whether a ghost of the area lives: it takes a strength every two seconds.
+pub fn Game.ghost_in_area(g: Game, w: World) -> bool {
+    for s in w.areas[g.sensor_area].sensors { if g.is_there(s.to_u64()) { return true } }
+    false
+}
+
+priv fn Game.has_active_groups(g: Game, w: World) -> bool {
+    for i in w.areas[g.area].groups {
+        let s = g.groups[i.to_u64()]
+        if s.active && s.step > 0 && g.is_there(w.groups[i.to_u64()].object.to_u64()) { return true }
+    }
+    false
+}
+
+/// Moves a group so that its first member is at `to`.
+priv fn Game.assemble(mut g: Game, w: World, group: u64, to: [u8; 3]) {
+    let first = w.groups[group].origins
+    for i in 0..first.len() {
+        let now: [u8; 3] = [0, 0, 0]
+        for a in 0u64..3 { now[a] = to[a].wrapping_add(first[i][a]).wrapping_sub(first[0][a]) }
+        let member = w.objects[w.groups[group].members[i].to_u64()].member.to_u64()
+        if g.origins[member] != now {
+            g.origins[member] = now
+            g.stale = true
+        }
+    }
+}
+
+// ---- Scripts ----
+
+/// The conditions of the area, then the global ones. An area left by a GOTO still runs the rest
+/// of its conditions.
+priv fn Game.run_conditions(mut g: Game, w: World, on: freescape.data.Condition) {
+    let t = Triggers.only(on)
+    for c in w.areas[g.area].conditions { let _ = execute(w, mut g, c, t) }
+    for c in w.global_conditions { let _ = execute(w, mut g, c, t) }
+}
+
+/// The code of an object, in the area with this index.
+priv fn Game.run_object(mut g: Game, w: World, area: u64, id: u8, on: freescape.data.Condition) {
+    let slot = w.areas[area].slots[id.to_u64()]
+    if slot == NONE { return }
+    let activated = on == freescape.data.Condition.Activated
+    let executed = false
+    if !w.objects[slot.to_u64()].code.instructions.is_empty() {
+        if activated { g.events.push(.ClearMessages) }
+        g.events.push(.Code { area: w.areas[area].id, id: id, trigger: on })
+        executed = execute(w, mut g, w.objects[slot.to_u64()].code, Triggers.only(on))
+    }
+    if activated && !executed { g.say(MSG_NO_EFFECT) }
+}
+
+/// Moves the player to an entrance; entrance 0 leaves them where they were.
+fn goto_area(w: World, mut g: Game, id: u8, entrance: u8) {
+    if !g.explored[id.to_u64()] {
+        g.explored[id.to_u64()] = true
+        g.vars[VAR_SCORE] = g.vars[VAR_SCORE].wrapping_add(17500)
+    }
+    let index = w.area_number(id)
+    let scale = w.areas[index].scale
+    if index != g.area {
+        // A half-made smooth step is forgotten.
+        g.smooth = SmoothStep {}
+        g.animate = true
+        g.area = index
+    }
+    g.stale = true
+
+    let place: Option<Entrance> = if entrance > 0 { w.areas[index].entrance(entrance) } else { .None }
+    let origin: [u8; 3] = if place is .Some(e) { e.origin } else { [255, 255, 255] }
+    g.player = enter_area(origin, g.position, g.player.height_number, scale)
+    let at = to_world(g.player.position, scale)
+    // An axis the entrance leaves open keeps its fraction.
+    for a in 0u64..3 { if origin[a] != 255 { g.position[a] = at[a] } }
+    if place is .Some(e) {
+        g.sensor_area = index
+        g.drop = true
+        if turned_by(e.turn) is .Some(v) {
+            g.yaw = v[0]
+            g.pitch = v[1]
+        }
+    }
+    // The way out of area 1 is entered looking down.
+    if id == 1 && entrance == 42 && !(w.start_area == 1 && w.start_entrance == 42) { g.pitch = -85.0 }
+    g.events.push(.ClearMessages)
+    if entrance > 0 {
+        g.goto_depth += 1
+        g.run_conditions(w, .Collided)
+        g.goto_depth -= 1
+    }
+}
+
+/// Yaw and pitch of an entrance, `.None` when the player keeps looking the same way. An entrance
+/// above 90 degrees looks straight up.
+pub fn turned_by(turn: [u8; 3]) -> Option<[f32; 2]> {
+    if turn[0] == 255 && turn[1] == 255 && turn[2] == 255 { return .None }
+    let yaw: f32 = 5.0 * turn[1].to_f32()
+    let pitch: f32 = 5.0 * turn[0].to_f32()
+    .Some([if yaw <= 90.0 { 90.0 - yaw } else { 450.0 - yaw }, pitch.min(90.0)])
+}
+
+/// The groups of the area make one move, once every 10 ticks.
+priv fn Game.move_groups(mut g: Game, w: World) {
+    let area = w.areas[g.area].id
+    for i in w.areas[g.area].groups {
+        let at = i.to_u64()
+        if !g.is_there(w.groups[at].object.to_u64()) || !g.groups[at].active { continue }
+        // ScummVM leaves a finished group at step -1 and would read outside its steps if a script
+        // started it again; here it starts over.
+        if g.groups[at].step < 0 { g.groups[at].step = 0 }
+        let step = g.groups[at].step.to_u64()
+        if step < w.groups[at].steps.len() { g.group_step(w, area, at, step) }
+        if g.groups[at].active {
+            if g.groups[at].step.to_i64() < w.groups[at].steps.len().to_i64() - 1 {
+                g.groups[at].step += 1
+            } else {
+                g.groups[at] = GroupState { step: -1, active: false }
+            }
+        }
+    }
+}
+
+priv fn Game.group_step(mut g: Game, w: World, area: u8, group: u64, step: u64) {
+    let opcode = w.groups[group].steps[step].opcode
+    let to = w.groups[group].steps[step].to
+    if opcode == 0x80 || opcode == 0xFF { g.groups[group].step = -1 }
+    if opcode == 0xFF { return }
+    if (opcode & 0x01) != 0 { let _ = execute(w, mut g, w.groups[group].steps[step].code, Triggers { collided: true }) }
+    if (opcode & 0x10) != 0 {
+        g.assemble(w, group, to)
+        g.groups[group].active = false
+        g.groups[group].step += 1
+    }
+    if opcode == 0 { g.assemble(w, group, to) }
+    if (opcode & 0x08) != 0 {
+        for m in w.groups[group].members {
+            let destroyed = (opcode & 0x20) != 0 || g.destroyed[m.to_u64()]
+            g.set_visible(w, area, m.to_u64(), (opcode & 0x40) == 0, destroyed)
+        }
+    }
+}
+
+// ---- Frames ----
+
+priv fn Game.hurt(mut g: Game, strength: i32, by: HurtBy) {
+    g.vars[VAR_STRENGTH] = g.vars[VAR_STRENGTH] - strength
+    g.events.push(.Hurt { strength: strength, by: by })
+}
+
+priv fn Game.say(mut g: Game, message: u8) { g.events.push(.Message(message)) }
+
+/// Starts an action: false when the game is over.
+priv fn Game.begin(mut g: Game) -> bool {
+    g.events.clear()
+    g.ending.is_none()
+}
+
+/// The frames after an action, until the clock has to move on.
+priv fn Game.finish(mut g: Game, w: World) {
+    for _ in 0..MAX_FRAMES {
+        g.check_crushed_by_group(w)
+        if g.animate && !w.areas[g.area].groups.is_empty() && !g.crushed {
+            g.animate = false
+            g.move_groups(w)
+        } else {
+            g.animate = false
+        }
+        g.deliver_shot(w)
+        g.check_ended(w)
+        if g.ending.is_some() { return }
+        if !(g.settle || g.drop || g.animate || g.fallen || g.crushed) && g.vars[VAR_NEW_KEY] <= 0 { return }
+        g.settle_objects(w)
+        g.drop_player(w)
+        if g.collect_key() is .Some(key) {
+            g.events.push(.Key(key))
+            if g.bits != g.logged_bits {
+                g.events.push(.Bit { bit: key, set: true })
+                g.logged_bits = g.bits.clone()
+            }
+        }
+    }
+}
+
+/// Objects that appeared on the player: small ones hurt, others crush.
+priv fn Game.settle_objects(mut g: Game, w: World) {
+    if !g.settle { return }
+    g.settle = false
+    let scale = w.areas[g.area].scale
+    let here = w.areas[g.area].id
+    g.movement.prepare(g.player)
+    let touched: Option<u8> = .None
+    let rest: Vec<Place> = []
+    for p in g.appeared.clone() {
+        if p.area != here {
+            rest.push(p)
+            continue
+        }
+        // Whether the object is still there is not asked. Only geometric objects crush, not ghosts.
+        let .Some(slot) = w.slot(p.area, p.id) else { continue }
+        if w.objects[slot].source.obj_type == SENSOR { continue }
+        let .Some(c) = g.cell(w.objects[slot]) else { continue }
+        if g.crushed || !g.movement.crushes(c, g.player.position) { continue }
+        if c.size[0].to_i32() <= 3 * scale && c.size[1].to_i32() <= 3 * scale && c.size[2].to_i32() <= 3 * scale {
+            if g.strength() > 0 { g.hurt(1, .Object) }
+            touched = .Some(p.id)
+        } else {
+            g.crushed = true
+            g.shot_until = g.ticks
+        }
+    }
+    g.appeared = rest
+    if touched is .Some(id) && !g.crushed { g.run_object(w, g.area, id, .Collided) }
+}
+
+priv fn Game.drop_player(mut g: Game, w: World) {
+    if !g.drop { return }
+    g.drop = false
+    g.refresh_objects(w)
+    let p = g.player
+    let d = g.movement.drop_on_cells(mut p)
+    g.player = p
+    g.position = to_world(p.position, p.scale)
+    if d.too_far {
+        g.pitch = 0.0
+        g.fallen = true
+    } else if d.cells > 0 {
+        g.events.push(.Fell(d.cells))
+    }
+}
+
+/// The moving parts of a group crush the player they touch.
+priv fn Game.check_crushed_by_group(mut g: Game, w: World) {
+    if g.crushed || w.areas[g.area].groups.is_empty() { return }
+    let scale = w.areas[g.area].scale
+    let p = g.position
+    let height: f32 = (32.0 * (g.player.height_number + 1).to_f32() - 16.0 / scale.to_f32()).trunc()
+    let body = Bounds { lo: [p[0] - 1.0, p[1] - height, p[2] - 1.0], hi: [p[0] + 1.0, p[1] - 1.0, p[2] + 1.0] }
+    for i in w.areas[g.area].groups {
+        if !g.is_there(w.groups[i.to_u64()].object.to_u64()) { continue }
+        for m in w.groups[i.to_u64()].members {
+            if g.bounds(w, m.to_u64(), scale) is .Some(b) && b.collides(body) {
+                g.crushed = true
+                return
+            }
+        }
+    }
+}
+
+/// The object of a shot runs its code when the shot arrives.
+priv fn Game.deliver_shot(mut g: Game, w: World) {
+    if g.ticks < g.shot_until { return }
+    let .Some(s) = g.shot else { return }
+    g.shot = .None
+    if s.area != g.area { return }
+    if s.object is .Some(id) { g.run_object(w, s.area, id, .Shot) }
+    g.run_conditions(w, .Shot)
+}
+
+priv fn Game.check_ended(mut g: Game, w: World) {
+    if g.ending.is_some() { return }
+    let won = w.areas[g.area].id == WIN_AREA
+    if g.fallen {
+        g.fallen = false
+        // The higher the fall the worse.
+        let damage = (g.movement.fall_cells.to_i32() - g.movement.max_fall) * 2 / w.areas[g.area].scale + 1
+        if damage > 8 { damage = 8 }
+        if g.strength() < damage {
+            g.say(MSG_FALLEN)
+            // Entering the last area still counts after a fatal fall.
+            g.end(if won { .Won } else { .Fallen })
+            return
+        }
+        g.hurt(damage, .Fall)
+    }
+    if won {
+        g.end(.Won)
+    } else if g.strength() == 0 {
+        g.say(MSG_NO_STRENGTH)
+        g.end(.NoStrength)
+    } else if g.timed_out {
+        g.say(MSG_TIMEOUT)
+        g.end(.Timeout)
+    } else if g.crushed {
+        g.say(MSG_CRUSHED)
+        g.end(.Crushed)
+    }
+}
+
+priv fn Game.end(mut g: Game, ending: Ending) {
+    g.ending = .Some(ending)
+    g.events.push(.Ended(ending))
+}
+
+priv fn Game.raise_spirits(mut g: Game) {
+    g.spirits_meter += 1
+    if g.spirits_position() >= SPIRITS_METER_MAX { g.timed_out = true }
+}
+
+/// What the player met runs its code, then the conditions run.
+priv fn Game.after_move(mut g: Game, w: World) {
+    let hit = g.movement.collided
+    let blocked = g.movement.blocked
+    g.sounded = false
+    g.moved_area = false
+    // A ghost in the way has no code and makes no bump.
+    let ghost = if w.slot(g.area_id(w), hit) is .Some(s) { w.objects[s].source.obj_type == SENSOR } else { false }
+    if hit != 0 && !ghost {
+        g.run_object(w, g.area, hit, .Collided)
+        // Code that made no sound and went nowhere bumps as well.
+        if blocked && !g.sounded && !g.moved_area { g.events.push(.Bump) }
+    }
+    g.run_conditions(w, .Collided)
+}
+
+priv fn Game.report_move(mut g: Game) {
+    if g.movement.fell_too_far {
+        g.pitch = 0.0
+        g.fallen = true
+    } else if g.movement.fell {
+        g.events.push(.Fell(g.movement.fall_cells))
+    } else if g.movement.climbed {
+        g.events.push(.Climbed)
+    }
+}
+
+/// Takes back what a move from `world` and `units` (the eyes) went into a solid object.
+priv fn Game.keep_out(mut g: Game, world: [f32; 3], units: [i16; 3]) {
+    let .Some(kept) = g.movement.keep_out(g.player, units) else { return }
+    for i in 0u64..2 {
+        if kept[i] { continue }
+        g.position[2 * i] = world[2 * i]
+        g.player.position[2 * i] = units[2 * i]
+    }
+}
+
+// ---- Actions ----
+
+/// One step of the original's movement. `heading` in degrees becomes the player's heading.
+pub fn Game.step(mut g: Game, w: World, heading: f32, dir: StepDir) {
+    if !g.begin() { return }
+    g.yaw = heading.rem_euclid(360.0)
+    let turn: f32 = match dir {
+        .Left => 90.0
+        .Right => -90.0
+        _ => 0.0
+    }
+    g.refresh_objects(w)
+    let world = g.position
+    let units = g.player.position
+    let p = g.player
+    g.movement.step_on_cells(mut p, g.yaw + turn, if dir == StepDir.Back { -1 } else { 1 }, g.gait.index())
+    g.player = p
+    g.position = to_world(p.position, p.scale)
+    g.keep_out(world, units)
+    g.report_move()
+    g.after_move(w)
+    g.finish(w)
+}
+
+/// One frame of smooth movement, `seconds` long, towards `direction` on x and z. Call it with
+/// [0, 0] when the player stops: that runs the code of a step begun. The clock is not advanced.
+pub fn Game.smooth_move(mut g: Game, w: World, direction: [f32; 2], seconds: f32) {
+    if !g.begin() { return }
+    g.refresh_objects(w)
+    let speed = SMOOTH_STEPS[g.gait.index()]
+    let distance = speed.to_f32() * 5.0 * seconds.clamp(0.0, 0.1)
+    let world = g.position
+    let units = units3(world, g.player.scale)
+    let p = g.player
+    let at = g.position
+    let slide = g.movement.smooth_on_cells(mut p, mut at, direction, distance)
+    g.player = p
+    g.position = at
+    g.keep_out(world, units)
+    let ends = false
+    if slide is .Some(s) {
+        g.report_move()
+        if s.blocked {
+            g.smooth.collided = s.collided
+            g.smooth.face = true
+            g.smooth.blocked = s.chosen == 0
+        } else if !g.smooth.face && s.collided != 0 {
+            g.smooth.collided = s.collided
+        }
+        g.smooth.travel += distance * 2.0 * g.player.scale.to_f32()
+        let length = (speed * g.player.scale).to_f32()
+        if g.smooth.travel >= length {
+            g.smooth.travel -= length
+            ends = true
+        }
+    } else if g.smooth.travel > 0.0 {
+        g.smooth.travel = 0.0
+        ends = true
+    }
+    if ends {
+        g.movement.collided = g.smooth.collided
+        g.movement.blocked = g.smooth.blocked
+        g.smooth = SmoothStep { travel: g.smooth.travel }
+        g.after_move(w)
+    }
+    g.finish(w)
+}
+
+/// Sets the view, in degrees. No code runs.
+pub fn Game.look(mut g: Game, yaw: f32, pitch: f32) {
+    g.yaw = yaw.rem_euclid(360.0)
+    g.pitch = pitch.clamp(-89.9, 90.0)
+}
+
+/// The keys for crawling, walking and running. Leaving the crawl needs room above and more than
+/// 3 strength; see `gait` for the result.
+pub fn Game.set_gait(mut g: Game, w: World, gait: Gait) {
+    if !g.begin() { return }
+    if gait == Gait.Crawl {
+        if g.player.height_number == MAX_HEIGHT_NUMBER {
+            g.refresh_objects(w)
+            let p = g.player
+            g.movement.lower_on_cells(mut p)
+            g.player = p
+            g.position[1] -= 32.0
+            g.report_move()
+            g.after_move(w)
+            g.vars[VAR_CRAWLING] = 128
+        }
+        g.gait = gait
+        g.say(MSG_CRAWL)
+    } else if g.player.height_number > 0 || g.stand_up(w) {
+        g.gait = gait
+        g.say(if gait == Gait.Run { MSG_RUN } else { MSG_WALK })
+    }
+    g.finish(w)
+}
+
+priv fn Game.stand_up(mut g: Game, w: World) -> bool {
+    if g.strength() <= 3 {
+        g.say(MSG_TOO_WEAK)
+        return false
+    }
+    g.refresh_objects(w)
+    let p = g.player
+    let raised = g.movement.rise_on_cells(mut p)
+    g.player = p
+    g.position = to_world(p.position, p.scale)
+    // Also when there was no room.
+    g.report_move()
+    g.after_move(w)
+    if raised {
+        g.vars[VAR_CRAWLING] = 0
+    } else {
+        g.gait = .Crawl
+        g.say(MSG_NO_ROOM)
+    }
+    raised
+}
+
+/// Uses what is under the middle of the view.
+pub fn Game.activate(mut g: Game, w: World) {
+    let pick = g.pick(w)
+    if !g.begin() { return }
+    let reach: Reach = match pick {
+        .Nothing => .TooFar
+        .Floor => .TooLarge
+        .Object(id) => g.reach(w, id) ?? .TooFar
+    }
+    if reach == Reach.Ok {
+        if pick is .Object(id) { g.run_object(w, g.area, id, .Activated) }
+    }
+    if reach == Reach.TooFar {
+        g.events.push(.ClearMessages)
+        g.say(MSG_OUT_OF_REACH)
+    }
+    g.finish(w)
+}
+
+/// Throws a rock at what is under the middle of the view. It arrives SHOT_TICKS later, with
+/// `pass_ticks`; until then nothing can be thrown.
+pub fn Game.shoot(mut g: Game, w: World) {
+    let pick = g.pick(w)
+    if !g.begin() || !g.ready_to_shoot() { return }
+    g.shot_until = g.ticks + SHOT_TICKS
+    g.shot = match pick {
+        .Nothing => .None
+        .Floor => .Some(Shot { area: g.area, object: .None })
+        .Object(id) => .Some(Shot { area: g.area, object: .Some(id) })
+    }
+    g.run_conditions(w, .Shot)
+    g.finish(w)
+}
+
+/// The last rock has landed.
+pub fn Game.ready_to_shoot(g: Game) -> bool { g.ticks >= g.shot_until }
+
+/// Lets the clock run, 50 ticks a second.
+pub fn Game.pass_ticks(mut g: Game, w: World, ticks: u32) {
+    if !g.begin() { return }
+    let end = g.ticks + ticks
+    while g.ticks < end && g.ending.is_none() {
+        // Nothing happens between multiples of 10 but the arrival of a shot.
+        let now = g.ticks
+        let next = (now / 10 + 1) * 10
+        if next > end { next = end }
+        if g.shot_until > now && g.shot_until < next { next = g.shot_until }
+        g.ticks = next
+        g.tick(w)
+        g.finish(w)
+    }
+}
+
+priv fn Game.tick(mut g: Game, w: World) {
+    let now = g.ticks
+    if now % TICKS_PER_SECOND == 0 {
+        let second = now / TICKS_PER_SECOND
+        if second % 120 == 0 { g.raise_spirits() }
+        if second % 10 == 0 { g.run_conditions(w, .Timeout) }
+    }
+    if now % 100 == 0 && g.ghost_in_area(w) && g.strength() > 0 { g.hurt(1, .Ghost) }
+    g.check_crushed_by_group(w)
+    if now % 10 == 0 && !w.areas[g.area].groups.is_empty() && !g.crushed {
+        g.animate = false
+        g.move_groups(w)
+        if now % 50 == 0 && g.has_active_groups(w) { g.run_conditions(w, .Collided) }
+    }
+}
+
+/// Puts the player at an entrance, as a script's GOTO does. For tests and tools.
+pub fn Game.goto(mut g: Game, w: World, area: u8, entrance: u8) {
+    if !g.begin() || !w.has_area(area) { return }
+    g.events.push(.Goto { area: area, entrance: entrance })
+    goto_area(w, mut g, area, entrance)
+    g.finish(w)
+}
+
+/// Puts the eyes somewhere in the current area. For tests and tools: nothing is checked.
+pub fn Game.put(mut g: Game, position: [f32; 3]) {
+    g.position = position
+    g.player.position = units3(position, g.player.scale)
+}
+
+// ---- Questions ----
+
+pub fn Game.area_id(g: Game, w: World) -> u8 { w.areas[g.area].id }
+
+pub fn Game.crawling(g: Game) -> bool { g.player.height_number == 0 }
+
+pub fn Game.strength(g: Game) -> i32 { g.vars[VAR_STRENGTH] }
+
+pub fn Game.score(g: Game) -> i32 { g.vars[VAR_SCORE] }
+
+pub fn Game.spirits_killed(g: Game) -> i32 { g.vars[VAR_SPIRITS_KILLED] }
+
+/// The marker of the spirits, from 0 to 64 where the game is lost.
+pub fn Game.spirits_position(g: Game) -> i32 {
+    g.spirits_meter * (SPIRITS_TO_KILL - g.spirits_killed()) / SPIRITS_TO_KILL
+}
+
+pub fn Game.has_explored(g: Game, area: u8) -> bool { g.explored[area.to_u64()] }
+
+/// `.None` when the area has no such object.
+pub fn Game.object_state(g: Game, w: World, area: u8, id: u8) -> Option<ObjState> {
+    let .Some(s) = w.slot(area, id) else { return .None }
+    .Some(ObjState { invisible: g.hidden[s], destroyed: g.destroyed[s] })
+}
+
+/// Whether the object exists and is neither invisible nor destroyed.
+pub fn Game.is_present(g: Game, w: World, area: u8, id: u8) -> bool {
+    if w.slot(area, id) is .Some(s) { g.is_there(s) } else { false }
+}
+
+/// The current origin of an object in cells; groups move their members.
+pub fn Game.origin(g: Game, w: World, area: u8, id: u8) -> Option<[u8; 3]> {
+    let .Some(s) = w.slot(area, id) else { return .None }
+    .Some(g.origin_of(w.objects[s]))
+}
+
+/// Solid objects the player overlaps, as a box from the feet to the eyes.
+pub fn Game.embedded_in(g: Game, w: World) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let eyes = g.player.position
+    let body = (g.player.height_number + 1) * w.areas[g.area].scale
+    let feet = eyes[1].to_i32() - (body - 1) * 64 - 32
+    for s in w.areas[g.area].moving {
+        if !g.is_there(s.to_u64()) { continue }
+        let .Some(c) = g.cell(w.objects[s.to_u64()]) else { continue }
+        if c.is_flat() || c.obj_type == SENSOR { continue }
+        if c.start(0) >= eyes[0] || eyes[0] >= c.end(0) || c.start(2) >= eyes[2] || eyes[2] >= c.end(2) { continue }
+        if c.start(1) < eyes[1] && c.end(1).to_i32() > feet { out.push(c.id) }
+    }
+    out
+}
+
+/// Whether the original lets the player use an object from here. `.None` when the area has no
+/// such object.
+pub fn Game.reach(g: Game, w: World, id: u8) -> Option<Reach> {
+    let scale = w.areas[g.area].scale
+    let .Some(slot) = w.slot(g.area_id(w), id) else { return .None }
+    let .Some(c) = g.cell(w.objects[slot]) else { return .None }
+    let distance: u16 = 0
+    for a in 0u64..3 {
+        if c.size[a].to_i32() > scale * 5 { return .Some(.TooLarge) }
+        let away = (c.origin[a].to_i32() * 64 + c.size[a].to_i32() * 32 - g.player.position[a].to_i32()).abs()
+        distance = distance.wrapping_add(away.to_u16())
+    }
+    .Some(if (distance.to_i32() / scale - 300).to_i16() >= 0 { .TooFar } else { .Ok })
+}

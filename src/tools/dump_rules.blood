@@ -1,0 +1,240 @@
+namespace freescape.tools
+
+// The part of the dump about src/rules: random play straight on the rules, and the saved routes
+// through the whole castle. After each action everything it did and changed is written.
+// tools/rust-dump/src/rules.rs does the same with the original's rules.
+
+const RULE_STEPS: u64 = 150
+/// Variables the scripts and rules look at most: keys, spirits, strength, crawling, score.
+const RULE_VARS: [u64; 8] = [28, 29, 31, 32, 61, 62, 8, 1]
+const DIRECTIONS: [[f32; 2]; 5] = [[0.0, 0.0], [1.0, 0.0], [0.6, -0.8], [-0.707, 0.707], [0.0, 1.0]]
+
+fn trigger_number(c: freescape.data.Condition) -> i64 {
+    match c {
+        .Collided => 0
+        .Timeout => 1
+        .Shot => 2
+        .Activated => 3
+    }
+}
+
+fn Out.numbers(mut o: Out, name: str, list: [i64]) {
+    o.word(name)
+    for v in list { o.int(v) }
+}
+
+fn ending_number(e: Option<freescape.rules.Ending>) -> i64 {
+    let .Some(x) = e else { return 0 }
+    match x {
+        .Won => 1
+        .NoStrength => 2
+        .Fallen => 3
+        .Crushed => 4
+        .Timeout => 5
+    }
+}
+
+fn one(v: bool) -> i64 { if v { 1 } else { 0 } }
+
+fn Out.events(mut o: Out, list: Vec<freescape.rules.GameEvent>) {
+    for e in list {
+        match e {
+            .Goto { area, entrance } => o.numbers("goto", [area.to_i64(), entrance.to_i64()])
+            .Code { area, id, trigger } => o.numbers("code", [area.to_i64(), id.to_i64(), trigger_number(trigger)])
+            .Object { area, id, visible, destroyed } => o.numbers("object", [area.to_i64(), id.to_i64(), one(visible), one(destroyed)])
+            .Bit { bit, set } => o.numbers("bit", [bit.to_i64(), one(set)])
+            .Key(k) => o.numbers("key", [k.to_i64()])
+            .ClearMessages => o.word("clear")
+            .Message(m) => o.numbers("message", [m.to_i64()])
+            .Riddle(r) => o.numbers("riddle", [r.to_i64()])
+            .Sound { id, sync } => o.numbers("sound", [id.to_i64(), one(sync)])
+            .Bump => o.word("bump")
+            .Climbed => o.word("climbed")
+            .Fell(c) => o.numbers("fell", [c.to_i64()])
+            .Hurt { strength, by } => o.numbers("hurt", [strength.to_i64(), match by { .Fall => 0i64, .Ghost => 1, .Object => 2 }])
+            .StartAnim { area, id } => o.numbers("anim", [area.to_i64(), id.to_i64()])
+            .Spfx { area, from, to } => o.numbers("spfx", [area.to_i64(), from.to_i64(), to.to_i64()])
+            .Redraw => o.word("redraw")
+            .Delay(t) => o.numbers("delay", [t.to_i64()])
+            .Ended(e) => o.numbers("ended", [ending_number(.Some(e))])
+        }
+    }
+}
+
+/// What the player is and where, and a hash of everything in the area; with `all`, in the castle.
+fn Out.rules_state(mut o: Out, w: freescape.rules.World, g: freescape.rules.Game, all: bool) {
+    let here = g.area_id(w)
+    o.numbers("at", [
+        here.to_i64(), g.ticks.to_i64(), g.strength().to_i64(), g.score().to_i64(), g.spirits_position().to_i64(),
+        g.gait.index().to_i64(), one(g.crawling()), one(g.ready_to_shoot()), one(g.ghost_in_area(w)), ending_number(g.ending)
+    ])
+    for v in g.player.position { o.int(v.to_i64()) }
+    o.f32s(g.position)
+    o.f32s([g.yaw, g.pitch])
+    for k in g.keys { o.int(k.to_i64()) }
+    let h: u64 = 0xCBF29CE484222325
+    let mix = 0x100000001B3u64
+    for b in g.bits { h = (h ^ b.to_u64()).wrapping_mul(mix) }
+    for v in g.vars { h = (h ^ v.to_u32().to_u64()).wrapping_mul(mix) }
+    for area in w.areas {
+        if area.id == 255 || (!all && area.id != here) { continue }
+        for id in 0u64..256 {
+            let .Some(s) = g.object_state(w, area.id, id.to_u8()) else { continue }
+            let at = g.origin(w, area.id, id.to_u8()) ?? [0, 0, 0]
+            h = (h ^ (id * 4 + (if s.invisible { 1 } else { 0 }) + (if s.destroyed { 2 } else { 0 }))).wrapping_mul(mix)
+            for a in 0u64..3 { h = (h ^ at[a].to_u64()).wrapping_mul(mix) }
+        }
+    }
+    o.text.push_u64(h)
+    o.end()
+}
+
+fn Out.picked(mut o: Out, name: str, p: freescape.rules.Pick) {
+    o.numbers(name, [match p { .Nothing => -2i64, .Floor => -1, .Object(id) => id.to_i64() }])
+}
+
+fn Out.rules_play(mut o: Out, w: freescape.rules.World, round: u64) {
+    let rng = Rng { state: 0x0123456789ABCDEF + round }
+    let gaits: [freescape.rules.Gait; 3] = [.Crawl, .Walk, .Run]
+    let dirs: [freescape.rules.StepDir; 4] = [.Forward, .Back, .Left, .Right]
+    let areas: Vec<u8> = []
+    for a in w.areas { if a.id != 255 { areas.push(a.id) } }
+    for area in areas {
+        o.numbers("area", [area.to_i64()])
+        o.end()
+        let g = freescape.rules.Game.new(w, round % 2 == 1)
+        o.events(g.events)
+        o.rules_state(w, g, true)
+        for n in 0..RULE_STEPS {
+            if g.ending.is_some() || n == 0 {
+                g = freescape.rules.Game.new(w, rng.next() % 2 == 1)
+                if round > 0 { for b in 1u64..33 { g.bits[b] = (rng.next() % 2).to_u8() } }
+                g.goto(w, area, (rng.next() % 40).to_u8())
+                o.word("new")
+                o.events(g.events)
+            }
+            if rng.next() % 3 == 0 && g.vars[29] < 10 { g.vars[29] = 20 }
+            let act = rng.next() % 24
+            o.int(act.to_i64())
+            if act < 7 {
+                // To an object, looking at it.
+                let here = g.area_id(w)
+                let id: u8 = 0
+                for _ in 0u64..60 {
+                    let i = (rng.next() % 256).to_u8()
+                    if id == 0 && g.is_present(w, here, i) { id = i }
+                }
+                let at = g.origin(w, here, id) ?? [64, 8, 64]
+                let scale = w.areas[w.area_number(here)].scale
+                let p: [f32; 3] = [0.0, 0.0, 0.0]
+                let away: u64 = if act < 3 { 40 } else { 200 }
+                for a in 0u64..3 { p[a] = 32.0 * at[a].to_f32() / scale.to_f32() + rng.spread(away) }
+                g.put(p)
+                o.int(id.to_i64())
+                if g.aim_at(w, id) is .Some(v) {
+                    o.word("aim")
+                    o.f32s(v)
+                    g.look(v[0], v[1])
+                }
+                o.numbers("reach", [match g.reach(w, id) { .None => -1i64, .Some(.Ok) => 0, .Some(.TooFar) => 1, .Some(.TooLarge) => 2 }])
+                for e in g.embedded_in(w) { o.int(e.to_i64()) }
+                if act % 3 == 0 { g.activate(w) } else if act % 3 == 1 { g.shoot(w) } else { g.pass_ticks(w, 1) }
+            } else if act < 13 {
+                let d = DIRECTIONS[rng.next() % 5]
+                let seconds: f32 = if rng.next() % 4 == 0 { 0.1 } else { 0.02 }
+                for _ in 0..1 + rng.next() % 40 {
+                    if g.ending.is_some() { break }
+                    g.smooth_move(w, d, seconds)
+                    o.events(g.events)
+                    g.pass_ticks(w, 1)
+                    o.events(g.events)
+                }
+                g.smooth_move(w, [0.0, 0.0], seconds)
+            } else if act < 16 {
+                let heading = (rng.next() % 72).to_f32() * 5.0
+                let dir = dirs[rng.next() % 4]
+                for _ in 0..rng.next() % 6 {
+                    g.step(w, heading, dir)
+                    if g.ending.is_some() { break }
+                    o.events(g.events)
+                }
+            } else if act == 16 {
+                g.set_gait(w, gaits[rng.next() % 3])
+            } else if act < 19 {
+                g.look((rng.next() % 3600).to_f32() / 10.0, (rng.next() % 1800).to_f32() / 10.0 - 90.0)
+                o.picked("pick", g.pick(w))
+                let from: [f32; 3] = [g.position[0] + rng.spread(30), g.position[1] + rng.spread(30), g.position[2] + rng.spread(30)]
+                let way: [f32; 3] = [rng.spread(4), rng.spread(4), rng.spread(4)]
+                let r = g.ray(w, from, way)
+                o.picked("ray", r.pick)
+                o.f32(r.distance)
+                if act == 17 { g.shoot(w) } else { g.activate(w) }
+            } else if act < 21 {
+                g.pass_ticks(w, (rng.next() % 120).to_u32())
+            } else if act == 21 {
+                g.pass_ticks(w, if rng.next() % 20 == 0 { 200000 } else { 510 })
+            } else if act == 22 {
+                let there = if rng.next() % 2 == 0 { area } else { areas[rng.next() % areas.len()] }
+                g.goto(w, there, (rng.next() % 40).to_u8())
+            } else {
+                let v = RULE_VARS[rng.next() % 8]
+                g.vars[v] = (rng.next() % 30).to_i32()
+                let b = 1 + rng.next() % 32
+                g.bits[b] = 1 - g.bits[b]
+                g.pass_ticks(w, 1)
+            }
+            o.events(g.events)
+            o.rules_state(w, g, n % 25 == 0)
+        }
+    }
+}
+
+/// Plays a saved route from tests/route_*.txt of freescape-data with the clock running.
+fn Out.rules_route(mut o: Out, w: freescape.rules.World, text: str) {
+    let g = freescape.rules.Game.new(w, text.starts_with("hero princess"))
+    let steps: u64 = 0
+    for line in text.lines() {
+        let words = line.split(" ")
+        let number = [0i64, 0, 0]
+        for i in 1..words.len() { if i < 4 { number[i - 1] = (try std.num.parse_i64(words[i])).ok() ?? 0 } }
+        let word = words[0]
+        if word == "" || word == "hero" { continue }
+        if word == "goal" {
+            o.numbers("goal", [number[0], number[1]])
+            o.rules_state(w, g, true)
+            continue
+        }
+        if word == "m" {
+            let from = g.area_id(w)
+            let d: [f32; 2] = [number[0].to_f32() / 1000.0, number[1].to_f32() / 1000.0]
+            for _ in 0..number[2] {
+                g.smooth_move(w, d, 0.02)
+                o.events(g.events)
+                g.pass_ticks(w, 1)
+                o.events(g.events)
+                if g.area_id(w) != from || g.ending.is_some() { break }
+            }
+            g.smooth_move(w, [0.0, 0.0], 0.02)
+            o.events(g.events)
+            g.pass_ticks(w, 1)
+        } else if word == "l" {
+            g.look(number[0].to_f32() / 100.0, number[1].to_f32() / 100.0)
+            g.events.clear()
+        } else if word == "s" {
+            g.shoot(w)
+            o.events(g.events)
+            g.pass_ticks(w, freescape.rules.SHOT_TICKS)
+        } else if word == "w" {
+            g.pass_ticks(w, number[0].to_u32())
+        } else {
+            if word == "a" { g.activate(w) } else { g.set_gait(w, if word == "crawl" { .Crawl } else if word == "walk" { .Walk } else { .Run }) }
+            o.events(g.events)
+            g.pass_ticks(w, 1)
+        }
+        o.events(g.events)
+        o.rules_state(w, g, false)
+        steps += 1
+    }
+    o.numbers("end", [ending_number(g.ending), steps.to_i64()])
+    o.end()
+}

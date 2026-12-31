@@ -1,0 +1,683 @@
+namespace freescape.rules
+
+// Port of crates/freescape-data/src/cell_movement.rs: the player movement of Castle Master 1
+// DOS, in integers (ScummVM engines/freescape/cellmovement.cpp, the original at DOS 0x8EAE).
+//
+// Units: 64 per cell, a cell is 32 / scale world units. The arithmetic wraps at 16 bits (8 bits
+// for cells) as in the original. The ground is at 0.
+
+/// The player keeps this far from faces.
+pub const RADIUS: i16 = 10
+/// The area the player keeps to, on x and z: 127 cells.
+const AREA_LIMIT: i16 = 8128
+/// Crawl, walk and run steps of the DOS release.
+pub const STEPS: [i32; 3] = [15, 30, 200]
+/// The same with ScummVM's smooth movement.
+pub const SMOOTH_STEPS: [i32; 3] = [15, 30, 120]
+/// Highest `CellPlayer.height_number`, standing.
+pub const MAX_HEIGHT_NUMBER: i32 = 1
+
+const CUBE: u8 = 1
+const SENSOR: u8 = 2
+const RECTANGLE: u8 = 3
+const DOWN_PYRAMID: u8 = 7
+const LINE: u8 = 10
+const GROUP: u8 = 15
+
+/// Sign of a wrapped 16-bit difference.
+priv fn diff(a: i16, b: i16) -> i16 { a.wrapping_sub(b) }
+
+priv fn units(cells: u8) -> i16 { cells.to_i16() << 6 }
+
+/// The cell of a coordinate.
+pub fn cell_of(coord: i16) -> u8 { (coord >> 6).to_u8() }
+
+/// a * b / c, halves up on the magnitudes.
+priv fn mul_div(a: i16, b: i16, c: i16) -> i16 {
+    let product = a.to_i32() * b.to_i32()
+    let dividend = product.abs()
+    let divisor = c.to_i32().abs()
+    if dividend == 0 || divisor == 0 { return 0 }
+    let quotient = dividend / divisor
+    if dividend % divisor >= divisor / 2 { quotient += 1 }
+    (if (product < 0) != (c < 0) { -quotient } else { quotient }).to_i16()
+}
+
+/// An object as the movement code sees it: a box, in cells.
+@derive(Copy, Eq)
+pub struct CellObject {
+    pub id: u8
+    pub obj_type: u8
+    pub origin: [u8; 3]
+    pub size: [u8; 3]
+    /// Comes from the global area 255.
+    pub global: bool = false
+}
+
+/// `.None` for what the movement leaves out: entrances and groups. File units are cells
+/// whatever the scale.
+pub fn CellObject.of(o: freescape.data.FObject, global: bool) -> Option<CellObject> {
+    // One object has a type that ScummVM corrects.
+    let kind: u8 = if o.id == 224 && o.obj_type == 29 { DOWN_PYRAMID } else { o.obj_type & 0x0F }
+    if kind == 0 || kind == GROUP { return .None }
+    // The original's sensors have no size.
+    let size: [u8; 3] = if kind == SENSOR { [0, 0, 0] } else { o.size }
+    .Some(CellObject { id: o.id, obj_type: kind, origin: o.pos, size: size, global: global })
+}
+
+pub fn CellObject.is_flat(o: CellObject) -> bool { o.obj_type == RECTANGLE || o.obj_type >= LINE }
+
+pub fn CellObject.end_cell(o: CellObject, axis: u64) -> u8 { o.origin[axis].wrapping_add(o.size[axis]) }
+
+pub fn CellObject.start(o: CellObject, axis: u64) -> i16 { units(o.origin[axis]) }
+
+pub fn CellObject.end(o: CellObject, axis: u64) -> i16 { units(o.end_cell(axis)) }
+
+/// Where the object ends when the sum of its cells does not wrap.
+priv fn CellObject.far(o: CellObject, axis: u64) -> i16 { o.start(axis).wrapping_add(units(o.size[axis])) }
+
+/// Whether `coord` is within the extent on `axis`, both ends included.
+priv fn CellObject.spans(o: CellObject, axis: u64, coord: i16) -> bool {
+    diff(coord, o.start(axis)) >= 0 && diff(o.far(axis), coord) >= 0
+}
+
+/// Keep one for the whole game: part of its state carries over from one move to the next, as
+/// in the original's memory.
+pub struct CellMovement {
+    /// Area objects, then global ones.
+    pub objects: Vec<CellObject> = []
+    flying: bool = false
+    /// Cells the player is tall.
+    body: i32 = 1
+    /// Cells.
+    max_climb: i32 = 1
+    pub max_fall: i32 = 2
+
+    /// Object whose collision code runs after the action, 0 for none.
+    pub collided: u8 = 0
+    /// A face stopped the player.
+    pub blocked: bool = false
+    pub climbed: bool = false
+    pub fell: bool = false
+    pub fell_too_far: bool = false
+    /// How far the last fall went.
+    pub fall_cells: u8 = 0
+
+    position: [i16; 3] = [0, 0, 0]
+    desired: [i16; 3] = [0, 0, 0]
+    delta: [i16; 3] = [0, 0, 0]
+    volume_max: [i16; 3] = [0, 0, 0]
+    volume_min: [i16; 3] = [0, 0, 0]
+    /// Where a collision stops the sweep.
+    corrected: [i16; 3] = [0, 0, 0]
+    /// On top of the object of that collision.
+    corrected_climb: [i16; 3] = [0, 0, 0]
+    /// Away from its face.
+    corrected_back: [i16; 3] = [0, 0, 0]
+    /// The closest of the corrected positions so far.
+    end: [i16; 3] = [0, 0, 0]
+    climb_target: [i16; 3] = [0, 0, 0]
+    end_back: [i16; 3] = [0, 0, 0]
+    fall_from: [i16; 3] = [0, 0, 0]
+    height: i16 = 0
+    /// Of the last correction: 1 for a solid object, 2 for a flat one.
+    shape: u8 = 0
+    falling: bool = false
+    below_distance: i16 = 0
+    /// Index of the object below; valid when `below_id` is not 0.
+    below: u64 = 0
+    below_id: u8 = 0
+}
+
+/// Clears what the last action recorded.
+priv fn CellMovement.start_action(mut m: CellMovement) {
+    m.collided = 0
+    m.blocked = false
+    m.climbed = false
+    m.fell = false
+    m.fell_too_far = false
+}
+
+priv fn in_bounds(x: i16, z: i16) -> bool { x >= 0 && x < AREA_LIMIT && z >= 0 && z < AREA_LIMIT }
+
+/// The distance from the position along the axes, as a wrapped word.
+priv fn CellMovement.manhattan(m: CellMovement, point: [i16; 3]) -> i16 {
+    let sum: i16 = 0
+    for axis in 0u64..3 {
+        let d = point[axis].wrapping_sub(m.position[axis])
+        sum = if d < 0 { sum.wrapping_sub(d) } else { sum.wrapping_add(d) }
+    }
+    sum
+}
+
+/// The coordinate on `axis` where the path reaches `value` on `along`.
+priv fn CellMovement.proportional(m: CellMovement, value: i16, axis: u64, along: u64) -> i16 {
+    m.position[axis].wrapping_add(mul_div(value.wrapping_sub(m.position[along]), m.delta[axis], m.delta[along]))
+}
+
+/// How far the player's top is over the object where the path is cut. It follows x even on a
+/// face across z.
+priv fn CellMovement.height_over(mut m: CellMovement, o: CellObject) -> i16 {
+    let y = m.proportional(m.corrected[0], 1, 0)
+    m.corrected[1] = y
+    m.corrected_back[1] = y
+    y.wrapping_add(m.height).wrapping_sub(o.start(1))
+}
+
+/// Keeps a correction that stops the player sooner than the ones before.
+priv fn CellMovement.use_if_closer(mut m: CellMovement, o: CellObject) {
+    let difference = diff(m.manhattan(m.end), m.manhattan(m.corrected))
+    if difference < 0 { return }
+    let shape: u8 = if o.is_flat() { 2 } else { 1 }
+    if difference == 0 && m.shape != 0 {
+        // As close: a flat object over a solid one, and of the same shape, the higher climb.
+        if m.shape > shape { return }
+        if m.shape == shape && diff(m.climb_target[1], m.corrected_climb[1]) >= 0 { return }
+    }
+    m.shape = shape
+    m.collided = o.id
+    m.blocked = true
+    m.climb_target = m.corrected_climb
+    m.end_back = m.corrected_back
+    m.end = m.corrected
+}
+
+/// Whether the object reaches into the swept volume, or ends on it.
+priv fn CellMovement.in_volume(m: CellMovement, o: CellObject, axis: u64) -> bool {
+    diff(o.start(axis), m.volume_max[axis]) < 0 && diff(o.end(axis), m.volume_min[axis]) >= 0
+}
+
+/// A face out of the swept volume stops nothing on its axis.
+priv fn CellMovement.outside_volume(m: CellMovement, axis: u64, face: i16) -> bool {
+    face < m.volume_min[axis] || face > m.volume_max[axis]
+}
+
+priv fn before_start(o: CellObject, axis: u64, value: i16) -> bool {
+    diff(value, o.start(axis).wrapping_sub(RADIUS)) < 0
+}
+
+/// The DOS release keeps the far edge.
+priv fn past_end(o: CellObject, axis: u64, value: i16) -> bool {
+    diff(value, o.far(axis).wrapping_add(RADIUS)) > 0
+}
+
+/// A face across x or z: false when the object needs nothing more.
+priv fn CellMovement.correct_across(mut m: CellMovement, o: CellObject, axis: u64) -> bool {
+    let other = 2 - axis
+    let back = m.delta[axis] < 0
+    if m.delta[axis] == 0 { return true }
+    let face = if back { o.end(axis).wrapping_add(RADIUS) } else { o.start(axis).wrapping_sub(RADIUS) }
+    m.corrected[axis] = face
+    if m.outside_volume(axis, face) { return true }
+    let along = m.proportional(face, other, axis)
+    m.corrected[other] = along
+    m.corrected_climb[other] = along
+    m.corrected_back[other] = along
+    if before_start(o, other, along) { return m.delta[other] >= 0 }
+    if past_end(o, other, along) { return m.delta[other] <= 0 }
+    if m.height_over(o) < 0 { return m.delta[1] >= 0 }
+    // On faces across z, the DOS release keeps the top.
+    let over = diff(m.corrected[1], o.far(1))
+    if over > 0 || (over == 0 && axis != 2) { return m.delta[1] <= 0 }
+
+    m.corrected_climb[1] = o.end(1)
+    let less = face.wrapping_sub(RADIUS + 1)
+    let more = face.wrapping_add(RADIUS + 1)
+    m.corrected_climb[axis] = if back { less } else { more }
+    m.corrected_back[axis] = if back { more } else { less }
+    m.use_if_closer(o)
+    false
+}
+
+/// A face across y: false when the object needs nothing more. `corrected_climb` keeps its last
+/// value here.
+priv fn CellMovement.correct_on_y(mut m: CellMovement, o: CellObject) -> bool {
+    let down = m.delta[1] < 0
+    if m.delta[1] == 0 { return true }
+    let face = if down { o.end(1).wrapping_add(RADIUS) } else { o.start(1).wrapping_sub(RADIUS) }
+    m.corrected[1] = face
+    if m.outside_volume(1, face) { return true }
+    let z = m.proportional(face, 2, 1)
+    m.corrected[2] = z
+    m.corrected_back[2] = z
+    if before_start(o, 2, z) { return m.delta[2] >= 0 }
+    if past_end(o, 2, z) { return m.delta[2] <= 0 }
+    let x = m.proportional(z, 0, 2)
+    m.corrected[0] = x
+    m.corrected_back[0] = x
+    if before_start(o, 0, x) { return m.delta[0] >= 0 }
+    if past_end(o, 0, x) { return m.delta[0] <= 0 }
+    m.corrected_back[1] = if down { face.wrapping_add(RADIUS) } else { face.wrapping_sub(RADIUS) }
+    m.use_if_closer(o)
+    false
+}
+
+/// The closest object under the point the player would fall from.
+priv fn CellMovement.find_object_below(mut m: CellMovement) {
+    let from = m.fall_from
+    m.below_distance = from[1]
+    m.below_id = 0
+    for i in 0..m.objects.len() {
+        let o = m.objects[i]
+        let distance = from[1].wrapping_sub(o.end(1))
+        if distance < 0 { continue }
+        if diff(o.start(0), from[0]) > 0 || diff(o.end(0), from[0]) < 0 { continue }
+        if diff(o.start(2), from[2]) > 0 || diff(o.end(2), from[2]) < 0 { continue }
+        let closer = m.below_distance.wrapping_sub(distance)
+        if closer < 0 { continue }
+        m.below_distance = distance
+        // Of the objects as far, a flat one is kept.
+        if closer == 0 && !o.is_flat() { continue }
+        m.below = i
+        m.below_id = o.id
+    }
+}
+
+/// Moves onto the object that stopped the player if their whole height fits there.
+priv fn CellMovement.climb(mut m: CellMovement) {
+    let to = m.climb_target
+    for o in m.objects {
+        if diff(o.start(1).wrapping_sub(m.height), to[1]) < 0 && diff(to[1], o.end(1)) < 0 && o.spans(0, to[0]) && o.spans(2, to[2]) {
+            return
+        }
+    }
+    m.blocked = false
+    m.climbed = true
+    m.desired = to
+}
+
+/// The volume the move sweeps, on the feet the whole height of the player: false when it does
+/// not move.
+priv fn CellMovement.start_sweep(mut m: CellMovement) -> bool {
+    m.shape = 0
+    m.falling = !m.flying
+    m.below_id = 0
+    m.height = 0
+    m.climb_target[1] = -1
+    if !m.flying {
+        m.fall_from = m.position
+        m.height = (m.body << 6).to_i16()
+    }
+    m.end = m.desired
+    m.end_back = m.desired
+    for axis in 0u64..3 {
+        m.delta[axis] = m.desired[axis].wrapping_sub(m.position[axis])
+        let back = m.delta[axis] < 0
+        let low = if back { m.desired[axis] } else { m.position[axis] }
+        let high = if back { m.position[axis] } else { m.desired[axis] }
+        if axis == 1 && !m.flying {
+            m.volume_min[axis] = low.wrapping_add(1)
+            m.volume_max[axis] = high.wrapping_add(m.height).wrapping_sub(1)
+        } else {
+            m.volume_max[axis] = high.wrapping_add(RADIUS - 1)
+            m.volume_min[axis] = low.wrapping_sub(RADIUS - 1)
+        }
+    }
+    m.delta[0] != 0 || m.delta[1] != 0 || m.delta[2] != 0
+}
+
+priv fn holds(o: CellObject, axis: u64, coord: i16) -> bool {
+    diff(o.start(axis), coord) < 0 && diff(o.end(axis), coord) >= 0
+}
+
+/// On the feet, the player follows the object under them up to a radius past its edge.
+priv fn CellMovement.follow_floor(mut m: CellMovement) {
+    for _ in 0u64..256 {
+        if !m.falling { return }
+        m.find_object_below()
+        if m.below_distance != 0 { return }
+        if m.below_id == 0 {
+            m.falling = false
+            return
+        }
+        let o = m.objects[m.below]
+        if holds(o, 0, m.desired[0]) && holds(o, 2, m.desired[2]) {
+            m.fall_from = m.desired
+            m.find_object_below()
+            m.falling = false
+            return
+        }
+        if m.delta[0] != 0 {
+            let edge = if m.delta[0] < 0 { o.start(0) } else { o.end(0) }
+            m.fall_from[0] = edge
+            m.fall_from[2] = m.proportional(edge, 2, 0)
+            if diff(m.fall_from[2], o.start(2)) >= 0 && diff(m.fall_from[2], o.end(2)) < 0 {
+                m.fall_from[0] = m.past_edge(0, edge)
+                continue
+            }
+        }
+        if m.delta[2] == 0 { return }
+        let edge = if m.delta[2] < 0 { o.start(2) } else { o.end(2) }
+        m.fall_from[0] = m.proportional(edge, 0, 2)
+        m.fall_from[2] = m.past_edge(2, edge)
+    }
+}
+
+priv fn CellMovement.past_edge(m: CellMovement, axis: u64, edge: i16) -> i16 {
+    if m.delta[axis] < 0 { edge.wrapping_sub(RADIUS) } else { edge.wrapping_add(RADIUS) }
+}
+
+/// Cuts the sweep at the faces of the objects in its volume.
+priv fn CellMovement.stop_at_faces(mut m: CellMovement) {
+    for i in 0..m.objects.len() {
+        let o = m.objects[i]
+        if m.in_volume(o, 0) && m.in_volume(o, 1) && m.in_volume(o, 2) {
+            if m.correct_across(o, 0) && m.correct_on_y(o) { let _ = m.correct_across(o, 2) }
+        }
+    }
+}
+
+/// The player falls off the floor, unless a face stops them first and they may climb onto it.
+priv fn CellMovement.end_sweep(mut m: CellMovement) {
+    if m.falling && diff(m.manhattan(m.fall_from), m.manhattan(m.end)) < 0 {
+        m.blocked = false
+        m.fall_from[1] = m.fall_from[1].wrapping_sub(m.below_distance)
+        m.desired = m.fall_from
+        m.fall_cells = cell_of(m.below_distance)
+        // A fall too far still collides with what is below.
+        m.collided = m.below_id
+        if m.fall_cells.to_i32() <= m.max_fall { m.fell = true } else { m.fell_too_far = true }
+        return
+    }
+    m.desired = m.end_back
+    if m.collided == 0 { m.collided = m.below_id }
+    let up = cell_of(m.climb_target[1].wrapping_sub(m.desired[1]))
+    if !m.flying && m.climb_target[1] >= 0 && up.to_i32() <= m.max_climb { m.climb() }
+}
+
+/// Coordinates that would wrap in the original.
+priv fn refused(coord: i16) -> bool {
+    let high = (coord >> 8).to_u8()
+    high == 0x7F || high == 0x9F
+}
+
+/// Where a move from `from` towards `target` (the feet, unless flying) ends.
+pub fn CellMovement.move_to(mut m: CellMovement, from: [i16; 3], target: [i16; 3]) -> [i16; 3] {
+    m.position = from
+    m.desired = target
+    if refused(target[0]) || refused(target[2]) { return from }
+    // Out of the area the player moves freely.
+    if in_bounds(from[0], from[2]) {
+        if !m.start_sweep() { return from }
+        m.follow_floor()
+        m.stop_at_faces()
+        m.end_sweep()
+    }
+    m.desired
+}
+
+/// Whether the object, the radius around it included, covers the player from the feet to the
+/// eyes, which are at `position`.
+pub fn CellMovement.crushes(m: CellMovement, o: CellObject, position: [i16; 3]) -> bool {
+    let axis: u64 = 0
+    while axis < 3 {
+        if diff(o.start(axis).wrapping_sub(RADIUS), position[axis]) >= 0 { return false }
+        if diff(o.end(axis).wrapping_add(RADIUS), position[axis]) < 0 { return false }
+        axis += 2
+    }
+    let top = (m.body - 1 + o.end_cell(1).to_i32()).to_u8()
+    diff(o.start(1), position[1]) < 0 && diff(units(top), position[1]) >= 0
+}
+
+/// The way out of the object along one axis, its radius included.
+priv fn way_out(o: CellObject, axis: u64, at: i16) -> i32 {
+    let r = RADIUS.to_i32()
+    let low = at.to_i32() - o.start(axis).to_i32() + r
+    let high = o.end(axis).to_i32() + r - at.to_i32()
+    if low < high { low } else { high }
+}
+
+/// How deep, in units, the feet stand in the box of an object with its radius around it: the way
+/// out along x or z of the deepest one, 0 outside all. Not in ScummVM; see `keep_out`.
+priv fn CellMovement.depth(m: CellMovement, x: i16, y: i16, z: i16) -> i32 {
+    let top = y.wrapping_add((m.body * 64).to_i16() - 1)
+    let deepest: i32 = 0
+    for o in m.objects {
+        if top <= o.start(1) || y >= o.end(1) { continue }
+        let along_x = way_out(o, 0, x)
+        if along_x <= deepest { continue }
+        let along_z = way_out(o, 2, z)
+        let out = if along_x < along_z { along_x } else { along_z }
+        if out > deepest { deepest = out }
+    }
+    deepest
+}
+
+/// Whether a move on one floor went into an object, and which of x and z it may keep.
+///
+/// The original only compares how far away the faces are, and a face the player is a unit past
+/// lies behind them. A move almost along a wall then counts as shorter than the way back to the
+/// face, and the player drifts through the wall. The original turns by 10 degrees and hardly gets
+/// there; with free headings, or the short moves of smooth movement, any wall leaks. One unit
+/// deep is what a move beside a wall may leave behind.
+pub fn CellMovement.keep_out(m: CellMovement, player: CellPlayer, from: [i16; 3]) -> Option<[bool; 2]> {
+    let to = player.position
+    if player.flying || to[1] != from[1] || to == from { return .None }
+    let feet = to[1].wrapping_sub(m.feet_below_eyes(player))
+    let most = m.depth(from[0], feet, from[2])
+    if most < 1 { most = 1 }
+    if m.depth(to[0], feet, to[2]) <= most { return .None }
+    let far_x = (to[0].to_i32() - from[0].to_i32()).abs()
+    let far_z = (to[2].to_i32() - from[2].to_i32()).abs()
+    let x_fits = m.depth(to[0], feet, from[2]) <= most
+    let z_fits = m.depth(from[0], feet, to[2]) <= most
+    // The axis that moved most is asked first.
+    if x_fits && (far_z <= far_x || !z_fits) { return .Some([true, false]) }
+    .Some([false, z_fits])
+}
+
+/// A world coordinate in the original's units, for an area of this scale.
+pub fn to_units(coord: f32, scale: i32) -> i16 {
+    (coord * (2.0 * scale.to_f32()) + 0.5).floor().to_i32().to_i16()
+}
+
+pub fn units3(world: [f32; 3], scale: i32) -> [i16; 3] {
+    [to_units(world[0], scale), to_units(world[1], scale), to_units(world[2], scale)]
+}
+
+/// The world position of `position`.
+pub fn to_world(position: [i16; 3], scale: i32) -> [f32; 3] {
+    let unit: f32 = 2.0 * scale.to_f32()
+    [position[0].to_f32() / unit, position[1].to_f32() / unit, position[2].to_f32() / unit]
+}
+
+/// The original's heading: cosine and sine in 64ths. Forward is (cos, sin) on x and z; a step to
+/// the left is yaw + 90.
+pub fn heading(yaw_degrees: f32) -> [i32; 2] {
+    let angle: f32 = yaw_degrees * 0.017453292
+    [(64.0 * angle.cos() + 0.5).floor().to_i32(), (64.0 * angle.sin() + 0.5).floor().to_i32()]
+}
+
+/// How far a step goes on x and z, rounded down before the sign.
+pub fn step_offset(heading: [i32; 2], step: i32, sign: i32) -> [i32; 2] {
+    // The shift rounds down, as a division by 64 of a negative number would not.
+    [sign * ((heading[0] * step) >> 6), sign * ((heading[1] * step) >> 6)]
+}
+
+/// What the callers keep of the player between actions.
+@derive(Copy, Eq)
+pub struct CellPlayer {
+    /// The eyes, in units of the current area.
+    pub position: [i16; 3] = [0, 0, 0]
+    /// 0 crawling, 1 standing.
+    pub height_number: i32 = 1
+    /// Of the current area.
+    pub scale: i32
+    pub flying: bool = false
+}
+
+/// What dropping onto the floor did.
+@derive(Copy, Eq)
+pub struct CellDrop {
+    pub cells: u8 = 0
+    /// More than the player may fall: it hurts.
+    pub too_far: bool = false
+}
+
+/// What a frame of smooth movement did.
+@derive(Copy, Eq)
+pub struct SlideMove {
+    /// Where the chosen move ended, at the feet.
+    pub end: [i16; 3]
+    /// Which goal was taken: 0 the whole move, 1 along x, 2 along z.
+    pub chosen: u64
+    /// Object met by the whole move, also when the player then slides.
+    pub collided: u8
+    /// Whether a face stopped the whole move.
+    pub blocked: bool
+}
+
+/// Where an entrance puts the eyes: the middle of its cell on x and z, the top cell of the body on
+/// y. An entrance byte of 255 keeps that axis of `last_world`, the last world position.
+pub fn enter_area(entrance: [u8; 3], last_world: [f32; 3], height_number: i32, scale: i32) -> CellPlayer {
+    let p = CellPlayer { height_number: height_number, scale: scale }
+    for axis in 0u64..3 {
+        p.position[axis] = if entrance[axis] == 255 {
+            to_units(last_world[axis], scale)
+        } else {
+            let above: i32 = if axis == 1 { 64 * scale * (height_number + 1) - 32 } else { 32 }
+            (entrance[axis].to_i32() * 64 + above).to_i16()
+        }
+    }
+    p
+}
+
+/// The limits of a move by this player.
+pub fn CellMovement.prepare(mut m: CellMovement, player: CellPlayer) {
+    m.flying = player.flying
+    m.body = if player.flying { 0 } else { (player.height_number + 1) * player.scale }
+    m.max_climb = player.scale
+    m.max_fall = 2 * player.scale
+    m.start_action()
+}
+
+/// How far below the eyes a move starts.
+pub fn CellMovement.feet_below_eyes(m: CellMovement, player: CellPlayer) -> i16 {
+    if player.flying { 0 } else { ((m.body - 1) * 64 + 32).to_i16() }
+}
+
+/// A step along the heading, from the feet. `sign` is -1 backwards, which is never faster than
+/// walking.
+pub fn CellMovement.step_on_cells(mut m: CellMovement, mut player: CellPlayer, yaw_degrees: f32, sign: i32, gait: u64) {
+    m.prepare(player)
+    let index = if sign < 0 && gait == 2 { 1 } else { gait }
+    let offset = step_offset(heading(yaw_degrees), STEPS[index] * player.scale, sign)
+    let feet = m.feet_below_eyes(player)
+    let from = player.position
+    from[1] = from[1].wrapping_sub(feet)
+    let target = from
+    target[0] = (target[0].to_i32() + offset[0]).to_i16()
+    target[2] = (target[2].to_i32() + offset[1]).to_i16()
+    player.position = m.move_to(from, target)
+    player.position[1] = player.position[1].wrapping_add(feet)
+}
+
+/// Stands up. True when the player rose. Nobody flies in Castle Master, so flying up and down
+/// is not ported.
+pub fn CellMovement.rise_on_cells(mut m: CellMovement, mut player: CellPlayer) -> bool {
+    m.prepare(player)
+    if player.height_number >= MAX_HEIGHT_NUMBER { return false }
+    // Standing up moves like flying, straight up.
+    let height = player.position[1]
+    let target = player.position
+    target[1] = (target[1].to_i32() + player.scale * 64).to_i16()
+    m.flying = true
+    player.position = m.move_to(player.position, target)
+    m.flying = false
+    let raised = player.position[1] == target[1]
+    if raised { player.height_number += 1 } else { player.position[1] = height }
+    raised
+}
+
+/// Crouches, which lowers the eyes by 32 world units.
+pub fn CellMovement.lower_on_cells(mut m: CellMovement, mut player: CellPlayer) {
+    m.prepare(player)
+    if player.height_number > 0 {
+        player.height_number -= 1
+        player.position[1] = (player.position[1].to_i32() - 64 * player.scale).to_i16()
+    }
+}
+
+/// The feet drop onto what is below, to the middle of a cell. Runs after entering an area and
+/// after an object is hidden.
+pub fn CellMovement.drop_on_cells(mut m: CellMovement, mut player: CellPlayer) -> CellDrop {
+    if player.flying { return CellDrop {} }
+    m.prepare(player)
+    let legs = ((m.body - 1) * 64).to_i16()
+    let position = player.position
+    position[1] = position[1].wrapping_sub(legs)
+    let feet = position[1]
+    m.flying = true
+    position = m.move_to(position, [position[0], 0, position[2]])
+    m.flying = false
+    let cells = cell_of(feet.wrapping_sub(position[1]))
+    // Without a fall the player stays, even if the move pushed them away from a face.
+    if cells != 0 {
+        m.fall_cells = cells
+        position[1] = ((position[1] & -64) | 0x20).wrapping_add(legs)
+        player.position = position
+    }
+    CellDrop { cells: cells, too_far: cells.to_i32() > m.max_fall }
+}
+
+/// A move from the feet towards `goal` (x and z), which leaves the player where they are. Returns
+/// where the feet end.
+pub fn CellMovement.try_cell_move(mut m: CellMovement, player: CellPlayer, goal: [i16; 2]) -> [i16; 3] {
+    let from = player.position
+    from[1] = from[1].wrapping_sub(m.feet_below_eyes(player))
+    m.start_action()
+    m.move_to(from, [goal[0], from[1], goal[1]])
+}
+
+/// The whole move, or else the axis with the most progress along `direction` (a unit vector on x
+/// and z). Leaves the recorded fall, climb and collision of the chosen move; `player` is not moved.
+pub fn CellMovement.slide_on_cells(mut m: CellMovement, player: CellPlayer, goal: [i16; 2], direction: [f32; 2]) -> SlideMove {
+    m.prepare(player)
+    let start = player.position
+    let goals: [[i16; 2]; 3] = [goal, [goal[0], start[2]], [start[0], goal[1]]]
+    let end = m.try_cell_move(player, goals[0])
+    let out = SlideMove { end: end, chosen: 0, collided: m.collided, blocked: m.blocked }
+    if out.blocked && !m.climbed && !m.fell && !m.fell_too_far {
+        let best = progress(start, end, direction)
+        for i in 1u64..3 {
+            end = m.try_cell_move(player, goals[i])
+            let far = progress(start, end, direction)
+            if far > best + 0.5 {
+                best = far
+                out.chosen = i
+            }
+        }
+        // The chosen move again, as the one that falls, climbs and collides.
+        out.end = m.try_cell_move(player, goals[out.chosen])
+    }
+    out
+}
+
+priv fn progress(start: [i16; 3], end: [i16; 3], direction: [f32; 2]) -> f32 {
+    (end[0].to_i32() - start[0].to_i32()).to_f32() * direction[0] + (end[2].to_i32() - start[2].to_i32()).to_f32() * direction[1]
+}
+
+/// A frame of smooth movement over `distance` world units. `world` is the eyes' position, which
+/// keeps what is finer than the original's units; `player.position` follows it. `direction` need
+/// not be a unit vector; `.None` when it is too short to be a move.
+pub fn CellMovement.smooth_on_cells(mut m: CellMovement, mut player: CellPlayer, mut world: [f32; 3], direction: [f32; 2], distance: f32) -> Option<SlideMove> {
+    let length = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt()
+    if length <= 0.5 { return .None }
+    let along: [f32; 2] = [direction[0] / length, direction[1] / length]
+    let scale = player.scale
+    let unit: f32 = 2.0 * scale.to_f32()
+    player.position = units3(world, scale)
+    let goal: [f32; 2] = [world[0] + along[0] * distance, world[2] + along[1] * distance]
+    let slide = m.slide_on_cells(player, [to_units(goal[0], scale), to_units(goal[1], scale)], along)
+    let wanted: [f32; 2] = [if slide.chosen == 2 { world[0] } else { goal[0] }, if slide.chosen == 1 { world[2] } else { goal[1] }]
+    for i in 0u64..2 {
+        let end = slide.end[2 * i]
+        world[2 * i] = if end == to_units(wanted[i], scale) { wanted[i] } else { end.to_f32() / unit }
+    }
+    let feet = m.feet_below_eyes(player)
+    if slide.end[1] != player.position[1].wrapping_sub(feet) {
+        world[1] = (slide.end[1].to_i32() + feet.to_i32()).to_f32() / unit
+    }
+    player.position = units3(world, scale)
+    .Some(slide)
+}
